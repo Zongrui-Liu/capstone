@@ -86,6 +86,37 @@ class ReportChecks(unittest.TestCase):
             self.assertEqual(data["markers"][1]["relative_seconds"], "1.000000001")
             self.assertEqual(data["duration_seconds"], "10.000000000")
 
+    def test_ring_batch_counts_use_moved_macs_and_disjoint_time_windows(self):
+        """Count both route forms, assigning a boundary event to the next batch."""
+        with tempfile.TemporaryDirectory() as directory:
+            one = _event("10.000000001", ip="")
+            two = _event("10.000000001")
+            three = _event("10.000000001", event="withdrawal", ip="")
+            four = _event("10.000000002", event="withdrawal")
+            five = _event("50", point="spine2", event="withdrawal")
+            unrelated = dict(one, mac="00:00:00:00:00:99")
+            path = _write_events(directory, [one, one, two, three, four, five, unrelated])
+            manifest = Path(directory) / "capture_manifest.json"
+            moved = {"identity_moves": 1, "hosts_per_leaf": 1,
+                     "reused_from_previous": 0, "after_hosts": [{"mac": one["mac"]}]}
+            manifest.write_text(json.dumps({
+                "started_epoch": "0",
+                "experiment": {"kind": "ring_scaling", "moves": [
+                    dict(moved, start_epoch="10", end_epoch="50"),
+                    dict(moved, start_epoch="50", end_epoch="90"),
+                    dict(moved, start_epoch="90", end_epoch="95", incomplete=True),
+                ]},
+            }), encoding="utf-8")
+            first, second = build_report_data(path, manifest)["ring_batches"]
+            self.assertEqual(first["nlri"], {
+                "mac_only_advertisement": 2, "mac_ip_advertisement": 1,
+                "mac_only_withdrawal": 1, "mac_ip_withdrawal": 1,
+            })
+            self.assertEqual(first["message"]["mac_only_advertisement"], 1)
+            self.assertEqual(first["distinct_messages"], 1)
+            self.assertEqual(second["nlri"]["mac_ip_withdrawal"], 1)
+            self.assertEqual(sum(second["nlri"].values()), 1)
+
     def test_report_embeds_data_without_executable_recorded_markup(self):
         """A recorded string cannot end the embedded JSON script element."""
         with tempfile.TemporaryDirectory() as directory:

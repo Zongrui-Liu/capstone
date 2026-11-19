@@ -22,6 +22,39 @@ sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=two_gateway_arps pytest -s bgp_evpn_cap
 ```
 
 `live_ring` is the default on `capstone_demo`.
+
+## Ring batch scaling
+
+Run this test from `/home/frr/frr/tests/topotests` in the existing container.
+
+```bash
+sudo -E env ENABLE_LIVE_ROUTE_GRAPH=false pytest -s bgp_evpn_capstone/test_evpn_ring_scaling.py
+```
+
+The test starts a fresh fabric with ten robot hosts on each of leaf1–leaf4.
+The controller stays on leaf5. After all initial robot adjacencies are ready,
+the test moves 1 through 10 robots per leaf in ten simultaneous batches. Each
+selected IP/MAC pair moves to the next leaf in the ring, and each leaf receives
+as many robots as it sends. Starts are 40 seconds apart, with a final 40-second
+observation window. Allow at least seven minutes plus setup and capture decoding.
+
+Each leaf selects its least recently moved robot identities first. MAC order
+breaks ties. The capture manifest records the old and new leaf for each robot
+in each batch. The test uses automatic GARP from `arp_notify` during the MAC
+change and sends no controller probes during the measurement window.
+
+Open `analysis/type2_timeline.html` in the run directory. The scaling chart plots
+4 through 40 moved robots against MAC-only and MAC/IP advertisements and
+withdrawals. Its count selector switches between individual Type-2 NLRIs and
+BGP UPDATE messages containing those records. It counts records from the
+selected robot MACs between each batch start and the next start or final end,
+including all observed copies on both spines. A BGP UPDATE can count in multiple
+series. The report also includes the move schedule and the normal timestamped
+capture timeline.
+
+With the repository bind mount, `/home/frr/frr/capstone_results/` in Docker
+appears under `capstone_results/` in the Ubuntu VM's FRR checkout. Open or copy
+the report from the VM directly. The HTML can be viewed by itself.
 Run the full main suite before interpreting an experiment; its original checks
 establish initial sessions, host adjacencies and routes. Each full run collects
 nine tests. `--pause-at-end` pauses before teardown for manual inspection.

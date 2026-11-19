@@ -25,6 +25,13 @@ button:hover { background:#1d3246; }
 button:focus-visible, select:focus-visible, input:focus-visible { outline:2px solid var(--ad); outline-offset:2px; }
 .tools { display:flex; flex-wrap:wrap; gap:10px 20px; align-items:center; margin:12px 0 18px; }
 .tools .spacer { flex:1; }
+.ring-summary { margin-top:20px; }
+.ring-summary .tools { margin:12px 0 0; }
+.ring-summary svg { height:auto; }
+.ring-summary .table-wrap { margin-top:10px; max-height:360px; }
+.ring-schedule td, .ring-schedule th { text-align:center; }
+.ring-schedule td:first-child, .ring-schedule th:first-child { text-align:left; }
+.ring-schedule .moved { color:#96ccf9; }
 .legend { display:inline-flex; gap:7px; align-items:center; }
 .swatch { width:22px; border-top:3px solid var(--ad); }
 .swatch.wd { border-color:var(--wd); border-top-style:dashed; }
@@ -73,6 +80,19 @@ footer { margin-top:15px; color:var(--muted); font-size:12px; }
   <div><h1>EVPN Type-2 capture timeline</h1><p class="muted">Advertisements and withdrawals plotted at recorded packet timestamps</p><p class="muted" id="method"></p><p class="muted mono" id="origin"></p></div>
   <div class="badge">Offline report · capture complete</div>
 </header>
+<section class="panel ring-summary" id="ring-summary" hidden>
+  <div class="table-head">
+    <div><h2>Type-2 traffic by mobility batch size</h2><p class="muted" id="ring-note"></p></div>
+    <label>Count<select id="ring-unit"><option value="nlri">Type-2 NLRIs</option><option value="message">BGP UPDATE messages</option></select></label>
+  </div>
+  <div class="tools" id="ring-legend"></div>
+  <div id="ring-chart"></div>
+  <details><summary>Counts by batch</summary><div class="table-wrap" id="ring-counts"></div></details>
+  <details><summary>Robot move schedule</summary>
+    <p>A dot marks an IP/MAC identity that moved in that batch. The scheduler picks the least recently moved robots at each leaf.</p>
+    <div class="table-wrap ring-schedule" id="ring-schedule"></div>
+  </details>
+</section>
 <div class="filters" aria-label="Timeline filters">
   <label>Robot MAC<select id="mac"><option value="">All MACs</option></select></label>
   <label>Route form<select id="form"><option value="">MAC-only + MAC/IP</option><option value="mac">MAC-only</option><option value="ip">MAC/IP</option></select></label>
@@ -142,6 +162,124 @@ function svgElement(tag, attributes, text) {
     for (const name of Object.keys(attributes)) { node.setAttribute(name, attributes[name]); }
     if (text !== undefined) { node.textContent = text; }
     return node;
+}
+
+const ringSeries = [
+    {key:"mac_only_advertisement", name:"MAC-only advertisement", color:"#39d0ff", width:8, radius:8},
+    {key:"mac_ip_advertisement", name:"MAC/IP advertisement", color:"#64e5a5", width:6, radius:6},
+    {key:"mac_only_withdrawal", name:"MAC-only withdrawal", color:"#ffb36b", width:4, radius:4},
+    {key:"mac_ip_withdrawal", name:"MAC/IP withdrawal", color:"#f2a7ff", width:2, radius:2},
+];
+
+// Build a small table for exact batch values or for the per-robot move matrix.
+function drawRingTable(target, columns, rows) {
+    const table = document.createElement("table");
+    const header = table.createTHead().insertRow();
+    for (const column of columns) {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        cell.textContent = column;
+        header.appendChild(cell);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+        const tr = body.insertRow();
+        for (const value of row) {
+            const cell = tr.insertCell();
+            if (value === true) {
+                cell.className = "moved";
+                cell.setAttribute("aria-label", "Moved");
+                cell.textContent = "●";
+            } else {
+                cell.textContent = value;
+            }
+        }
+    }
+    document.getElementById(target).replaceChildren(table);
+}
+
+function drawRingChart(batches) {
+    const unit = document.getElementById("ring-unit").value;
+    const unitName = unit === "nlri" ? "Type-2 NLRIs" : "BGP UPDATE messages";
+    const interval = report.experiment.batch_interval_seconds;
+    const scope = "Both spines and all leaf links · moved robot MACs only · " + interval + " s batches";
+    document.getElementById("ring-note").textContent = unit === "nlri" ? scope :
+        scope + " · An UPDATE can count in more than one series.";
+
+    const maximum = Math.max(1, ...batches.flatMap(batch => Object.values(batch[unit])));
+    const tick = Math.max(1, Math.ceil(maximum / 5));
+    const ceiling = tick * 5;
+    const maxRobots = batches[batches.length - 1].identity_moves;
+    const x = count => 76 + 852 * count / maxRobots;
+    const y = count => 266 - 234 * count / ceiling;
+    const svg = svgElement("svg", {viewBox:"0 0 960 328", role:"img",
+        "aria-label":unitName + " by robot count for advertisements and withdrawals"});
+    svg.appendChild(svgElement("text", {x:76, y:18}, unitName));
+    for (let value = 0; value <= ceiling; value += tick) {
+        svg.appendChild(svgElement("line", {class:"grid", x1:76, y1:y(value), x2:928, y2:y(value)}));
+        svg.appendChild(svgElement("text", {x:64, y:y(value)+4, "text-anchor":"end"}, value));
+    }
+    for (const batch of batches) {
+        const robots = batch.identity_moves;
+        svg.appendChild(svgElement("text", {x:x(robots), y:288, "text-anchor":"middle"}, robots));
+    }
+    svg.appendChild(svgElement("text", {x:502, y:312, "text-anchor":"middle"}, "Robots moved in the batch"));
+
+    // Layer narrower lines and smaller points so equal measurements stay visible.
+    for (const series of ringSeries) {
+        const points = batches.map(batch => x(batch.identity_moves) + "," + y(batch[unit][series.key]));
+        svg.appendChild(svgElement("polyline", {points:points.join(" "), fill:"none",
+            stroke:series.color, "stroke-width":series.width, "stroke-linejoin":"round"}));
+    }
+    for (const series of ringSeries) {
+        for (const batch of batches) {
+            const count = batch[unit][series.key];
+            const point = svgElement("circle", {cx:x(batch.identity_moves), cy:y(count),
+                r:series.radius, fill:series.color});
+            point.appendChild(svgElement("title", {}, batch.identity_moves + " robots · " + series.name + " · " + count));
+            svg.appendChild(point);
+        }
+    }
+    document.getElementById("ring-chart").replaceChildren(svg);
+
+    const columns = ["Robots moved", "Per leaf", "Also moved in previous batch", ...ringSeries.map(series => series.name)];
+    if (unit === "message") { columns.push("Distinct UPDATEs overall"); }
+    const rows = [];
+    for (const batch of batches) {
+        const row = [batch.identity_moves, batch.hosts_per_leaf, batch.reused_from_previous];
+        for (const series of ringSeries) { row.push(batch[unit][series.key]); }
+        if (unit === "message") { row.push(batch.distinct_messages); }
+        rows.push(row);
+    }
+    drawRingTable("ring-counts", columns, rows);
+}
+
+function initRingSummary() {
+    const batches = report.ring_batches || [];
+    if (!batches.length) { return; }
+    document.getElementById("ring-summary").hidden = false;
+    for (const series of ringSeries) {
+        const legend = document.createElement("span");
+        legend.className = "legend";
+        const swatch = document.createElement("i");
+        swatch.className = "swatch";
+        swatch.style.borderColor = series.color;
+        legend.append(swatch, series.name);
+        document.getElementById("ring-legend").appendChild(legend);
+    }
+    const identities = new Map();
+    for (const move of report.experiment.moves) {
+        for (const state of move.after_hosts) { identities.set(state.mac, state.ip.split("/")[0]); }
+    }
+    const rows = [];
+    for (const mac of Array.from(identities.keys()).sort()) {
+        const row = [identities.get(mac)];
+        for (const batch of batches) { row.push(batch.moved_macs.includes(mac) ? true : ""); }
+        rows.push(row);
+    }
+    drawRingTable("ring-schedule", ["Robot IP", ...batches.map(batch => batch.identity_moves + " robots")], rows);
+    document.getElementById("ring-unit").addEventListener("change", () => drawRingChart(batches));
+    drawRingChart(batches);
 }
 
 // Select records by host identity, route form, observed link, and capture time.
@@ -390,6 +528,7 @@ document.getElementById("export").addEventListener("click", exportRows);
 document.getElementById("origin").textContent = report.origin_utc ? "Time origin: " + report.origin_utc : "No Type-2 records were decoded";
 document.getElementById("method").textContent = (report.experiment || {}).method || "";
 document.getElementById("footer").textContent = "Source: " + report.events_csv + " · " + events.length.toLocaleString() + " decoded NLRI records · standalone report; no live server or external assets required";
+initRingSummary();
 resetFilters();
 </script>
 </body>

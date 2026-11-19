@@ -17,7 +17,7 @@ The topology matches project_topology.pdf:
   * leaf1 .. leaf4           - VTEPs, L2VNI 1000 (subnet 45.0.0.0/24, SVI 45.0.0.1)
   * leaf5                    - VTEP, L2VNI 2000 (SVI 20.0.0.1), hosts the Controller
   * all leaves               - L3VNI 500 in tenant VRF500 (symmetric IRB)
-  * host11/host12 .. host41/host42 - dual hosts behind leaf1..leaf4
+ * host11/host12 .. host41/host42 - dual hosts behind leaf1..leaf4
   * Controller               - behind leaf5
 
 The underlay runs eBGP-unnumbered between each leaf and both spines. EVPN is
@@ -41,6 +41,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from functools import partial
 
 import pytest
 
@@ -63,6 +64,7 @@ SPINES = {
     "spine1": "10.0.0.101",
     "spine2": "10.0.0.102",
 }
+
 
 # Per-leaf description. "hosts" maps host name -> (ip/prefix, mac).
 LEAVES = {
@@ -152,7 +154,7 @@ def _viz_post(event):
         return False
 
 
-def _viz_publish_topology():
+def _viz_publish_topology(leaves=LEAVES):
     "Send the fabric nodes and links to the visualizer, if it is running."
     if not _viz_post({"action": "RESET"}):
         logger.info("Visualizer not reachable at %s, skipping", VISUALIZER_URL)
@@ -160,15 +162,15 @@ def _viz_publish_topology():
 
     for spine in SPINES:
         _viz_post({"action": "ADD_NODE", "id": spine, "type": "spine"})
-    for leaf, spec in LEAVES.items():
+    for leaf, spec in leaves.items():
         _viz_post({"action": "ADD_NODE", "id": leaf, "type": "vtep"})
         for host in spec["hosts"]:
             _viz_post({"action": "ADD_NODE", "id": host, "type": "host"})
 
     for spine in SPINES:
-        for leaf in LEAVES:
+        for leaf in leaves:
             _viz_post({"action": "ADD_LINK", "source": spine, "target": leaf})
-    for leaf, spec in LEAVES.items():
+    for leaf, spec in leaves.items():
         for host in spec["hosts"]:
             _viz_post({"action": "ADD_LINK", "source": leaf, "target": host})
 
@@ -217,19 +219,20 @@ def _route_sampler(tgen):
         )
 
 
-def build_topo(tgen):
-    "Build the Capstone EVPN fabric."
+def build_topo(tgen, leaves=LEAVES):
+    """Build the Capstone EVPN fabric with the supplied leaf and host map."""
 
+    tgen.capstone_leaves = leaves
     for spine in SPINES:
         tgen.add_router(spine)
-    for leaf in LEAVES:
+    for leaf in leaves:
         tgen.add_router(leaf)
 
     # Full spine-leaf mesh: every leaf to every spine.
     # Use direct point-to-point links so the auto-generated switch interface
     # names do not exceed the 15-character Linux interface name limit.
     for spine in SPINES:
-        for leaf in LEAVES:
+        for leaf in leaves:
             tgen.add_link(
                 tgen.gears[spine],
                 tgen.gears[leaf],
@@ -238,7 +241,7 @@ def build_topo(tgen):
             )
 
     # Hosts hang off their leaf access ports.
-    for leaf, spec in LEAVES.items():
+    for leaf, spec in leaves.items():
         for host in spec["hosts"]:
             ip = spec["hosts"][host][0]
             tgen.add_host(host, ip, "via {}".format(spec["gw"]))
@@ -298,21 +301,26 @@ ip link set vni{l2vni} up
 
 def setup_module(mod):
     "Sets up the pytest environment"
-    tgen = Topogen(build_topo, mod.__name__)
+    setup_fabric(mod, early_arp_accept=MOBILITY_ANNOUNCEMENT_METHOD == "live_ring")
+
+
+def setup_fabric(mod, early_arp_accept, leaves=LEAVES):
+    """Start the fabric for pytest module mod with its chosen leaf configuration."""
+    tgen = Topogen(partial(build_topo, leaves=leaves), mod.__name__)
     tgen.start_topology()
 
     # Program the VXLAN/bridge/SVI dataplane on every leaf before FRR starts.
-    for leaf, spec in LEAVES.items():
+    for leaf, spec in leaves.items():
         logger.info("Programming EVPN dataplane on %s", leaf)
         _setup_leaf_dataplane(tgen, leaf, spec)
-        if MOBILITY_ANNOUNCEMENT_METHOD == "live_ring" and spec["l2vni"] == 1000:
+        if early_arp_accept and spec["l2vni"] == 1000:
             # Match the live-ring baseline: accept GARP before host discovery.
             tgen.net[leaf].cmd_raises(
                 "sysctl -w net.ipv4.conf.{}.arp_accept=1".format(spec["l2br"])
             )
 
     # Fix host MAC addresses to match the diagram.
-    for spec in LEAVES.values():
+    for spec in leaves.values():
         for host in spec["hosts"]:
             mac = spec["hosts"][host][1]
             tgen.net[host].cmd_raises(
@@ -325,7 +333,7 @@ def setup_module(mod):
 
     tgen.start_router()
 
-    _viz_publish_topology()
+    _viz_publish_topology(leaves)
 
     if ENABLE_LIVE_ROUTE_GRAPH:
         _sampler_stop.clear()
@@ -438,7 +446,7 @@ def test_evpn_vnis_present():
 
 def _prime_host_adjacencies(tgen):
     "Generate host traffic so every leaf learns its local host MAC/IP."
-    for spec in LEAVES.values():
+    for spec in tgen.capstone_leaves.values():
         gw = spec["gw"]
         for host in spec["hosts"]:
             # Best effort: pinging the gateway triggers ARP so the leaf
@@ -700,7 +708,7 @@ def _mobility_host_state(tgen, host_name):
         tgen: Existing running Topogen topology, obtained with get_topogen().
             It provides hosts through tgen.net and FRR routers through
             tgen.gears. It is not a hostname and does not create a new fabric.
-        host_name (str): Host namespace name in LEAVES, such as "host11".
+        host_name (str): Host namespace name in the running topology, such as "host11".
             Pass the name, rather than a host object, IP, MAC, or leaf name.
 
     Returns:
@@ -723,13 +731,13 @@ def _mobility_host_state(tgen, host_name):
         Actual IP/MAC values depend on earlier exchanges.
     """
     leaf_name = None
-    for name, spec in LEAVES.items():
+    for name, spec in tgen.capstone_leaves.items():
         if host_name in spec["hosts"]:
             leaf_name = name
             break
     assert leaf_name is not None, "Unknown host: {}".format(host_name)
 
-    spec = LEAVES[leaf_name]
+    spec = tgen.capstone_leaves[leaf_name]
     assert spec["l2vni"] == 1000, "{} must use robot VNI 1000".format(host_name)
     host = tgen.net[host_name]
 

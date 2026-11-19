@@ -47,6 +47,53 @@ def _event_sort_key(row):
     return _epoch_decimal(row["timestamp_epoch"])
 
 
+def _ring_batch_counts(events, experiment, origin):
+    """Count four Type-2 categories in each completed ring batch's time window.
+
+    events are decoded CSV rows. experiment is the capture manifest section
+    with each batch's moved identities and timestamps. origin is the timeline
+    zero as a Decimal. Count all captured links and exclude unrelated MACs.
+    """
+    if experiment.get("kind") != "ring_scaling" or origin is None:
+        return []
+
+    categories = (
+        "mac_only_advertisement", "mac_ip_advertisement",
+        "mac_only_withdrawal", "mac_ip_withdrawal",
+    )
+    batches = []
+    for move in experiment["moves"]:
+        if move.get("incomplete") or "end_epoch" not in move:
+            continue
+        start = _epoch_decimal(move["start_epoch"])
+        end = _epoch_decimal(move["end_epoch"])
+        moved_macs = {state["mac"].lower() for state in move["after_hosts"]}
+        nlris = dict.fromkeys(categories, 0)
+        messages = {category: set() for category in categories}
+        for row in events:
+            if row["mac"].lower() not in moved_macs:
+                continue
+            if not start <= _epoch_decimal(row["timestamp_epoch"]) < end:
+                continue
+            form = "mac_ip" if row["ip"] else "mac_only"
+            category = form + "_" + row["event"]
+            nlris[category] += 1
+            messages[category].add((row["capture_point"], row["frame_number"],
+                                    row["bgp_message_index"]))
+        batches.append({
+            "hosts_per_leaf": move["hosts_per_leaf"],
+            "identity_moves": move["identity_moves"],
+            "reused_from_previous": move["reused_from_previous"],
+            "moved_macs": sorted(moved_macs),
+            "start_seconds": format(start - origin, "f"),
+            "end_seconds": format(end - origin, "f"),
+            "nlri": nlris,
+            "message": {category: len(keys) for category, keys in messages.items()},
+            "distinct_messages": len(set().union(*messages.values())),
+        })
+    return batches
+
+
 def build_report_data(events_csv, manifest_path=None):
     """Read decoded NLRIs and prepare timestamp-preserving browser data.
 
@@ -158,6 +205,7 @@ def build_report_data(events_csv, manifest_path=None):
         if manifest.get("stopped_epoch") is not None:
             duration = max(duration, _epoch_decimal(manifest["stopped_epoch"]) - origin)
     markers.sort(key=_event_sort_key)
+    experiment = manifest.get("experiment", {})
 
     return {
         "events_csv": events_csv.name,
@@ -166,7 +214,8 @@ def build_report_data(events_csv, manifest_path=None):
         "duration_seconds": format(duration, "f"),
         "events": events, "markers": markers,
         "by_capture_point": points, "by_link": links, "totals": totals,
-        "experiment": manifest.get("experiment", {}),
+        "experiment": experiment,
+        "ring_batches": _ring_batch_counts(events, experiment, origin),
     }
 
 

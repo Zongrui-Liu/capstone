@@ -453,14 +453,14 @@ def decode_vxlan_packets(session):
 def read_robot_host_states(tgen, fabric):
     """Read every configured robot host's current identity without sending traffic.
 
-    tgen is the running Topogen object. fabric is the main test module; its
-    LEAVES dictionary identifies robot L2VNI 1000 and its existing
-    _mobility_host_state helper reads current IP/MAC values. Returns a list of
+    tgen is the running Topogen object with the leaf and host configuration.
+    fabric is the main test module; its existing _mobility_host_state helper
+    reads current IP/MAC values. Returns a list of
     host/leaf/ip/mac/vtep/gateway dictionaries. The controller is excluded.
     The list is discovered from configuration, not limited to eight hosts.
     """
     states = []
-    for spec in fabric.LEAVES.values():
+    for spec in tgen.capstone_leaves.values():
         if spec["l2vni"] != 1000:
             continue
         for host_name in spec["hosts"]:
@@ -776,20 +776,21 @@ def _run_ring_stage(pool, tgen, commands_by_host):
         future.result()
 
 
-def rotate_live_ring(tgen, session, before):
-    """Move each IP/MAC pair to the next host slot in clockwise leaf order.
+def rotate_live_ring(tgen, session, before, hosts_per_leaf=1):
+    """Move each IP/MAC pair to the same selected position on the next leaf.
 
-    before is a list of fresh host-state records ordered leaf1 through leaf4.
-    session is the active capture. Returns the planned new states after all
-    commands finish. Each stage runs in parallel and completes before the next
-    begins. Changing MACs last lets arp_notify announce the intended pair.
+    tgen is the running topology. session holds the captures and markers.
+    before contains hosts_per_leaf current state records from each leaf,
+    grouped in clockwise leaf order. Returns the new states in that order.
+    Each stage runs across all selected hosts before the next stage begins.
+    Changing MACs last lets arp_notify announce the intended pair.
     """
     after = []
     clear_ips = {}
     configure_ips = {}
     configure_macs = {}
     for index, slot in enumerate(before):
-        identity = before[index - 1]
+        identity = before[index - hosts_per_leaf]
         state = slot.copy()
         state.update(ip=identity["ip"], mac=identity["mac"])
         after.append(state)
