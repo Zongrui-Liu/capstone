@@ -6,6 +6,7 @@ import csv
 import json
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if __package__:
@@ -23,6 +24,9 @@ ARP_FIELDS = ["timestamp_epoch", "timestamp_utc", "capture_point", "interface",
 
 ARP_RETRY_DELAY_SECONDS = 0.5
 ARP_RETRY_TIMEOUT_SECONDS = 5
+LIVE_RING_HOSTS = ("host11", "host21", "host31", "host41")
+LIVE_RING_BASELINE_SECONDS = 2
+LIVE_RING_OBSERVATION_SECONDS = 15
 
 VXLAN_FIELDS = [
     "timestamp_epoch", "timestamp_utc", "capture_point", "interface", "frame_number",
@@ -752,6 +756,101 @@ def run_two_gateway_mobility_sequence(tgen, fabric, session, report, host_pairs)
         move["kernel_after_observation"] = read_host_kernel_neighbors(tgen, fabric, after)
 
 
+def _run_host_commands(host, commands):
+    """Run ordered commands on one Topogen host, raising if any fails."""
+    for command in commands:
+        host.cmd_raises(command)
+
+
+def _run_ring_stage(pool, tgen, commands_by_host):
+    """Run one stage across host namespaces and wait for all commands to finish.
+
+    pool is a ThreadPoolExecutor, tgen is the running topology and
+    commands_by_host maps each host name to its ordered command tuple.
+    A failed stage raises before the next stage can start.
+    """
+    pending = []
+    for name, commands in commands_by_host.items():
+        pending.append(pool.submit(_run_host_commands, tgen.net[name], commands))
+    for future in pending:
+        future.result()
+
+
+def rotate_live_ring(tgen, session, before):
+    """Move each IP/MAC pair to the next host slot in clockwise leaf order.
+
+    before is a list of fresh host-state records ordered leaf1 through leaf4.
+    session is the active capture. Returns the planned new states after all
+    commands finish. Each stage runs in parallel and completes before the next
+    begins. Changing MACs last lets arp_notify announce the intended pair.
+    """
+    after = []
+    clear_ips = {}
+    configure_ips = {}
+    configure_macs = {}
+    for index, slot in enumerate(before):
+        identity = before[index - 1]
+        state = slot.copy()
+        state.update(ip=identity["ip"], mac=identity["mac"])
+        after.append(state)
+        name = state["host"]
+        clear_ips[name] = ("ip -4 addr flush dev eth0",)
+        configure_ips[name] = (
+            "ip address add {} dev eth0".format(state["ip"]),
+            "ip route replace default via {} dev eth0".format(state["gateway"]),
+        )
+        configure_macs[name] = ("ip link set dev eth0 address {}".format(state["mac"]),)
+
+    # Reuse the worker pool and wait for each stage before changing more state.
+    with ThreadPoolExecutor(max_workers=len(before)) as pool:
+        capture.capture_mark(session, "ring_clear_ipv4_start")
+        _run_ring_stage(pool, tgen, clear_ips)
+        capture.capture_mark(session, "ring_assign_ipv4_start")
+        _run_ring_stage(pool, tgen, configure_ips)
+        capture.capture_mark(session, "ring_change_mac_start")
+        _run_ring_stage(pool, tgen, configure_macs)
+    return after
+
+
+def run_live_ring_sequence(tgen, fabric, session, report, states):
+    """Record one live rotation and its passive observation window.
+
+    states lists the four original host slots. session owns the capture and
+    timeline markers. report receives the move, sysctl values and initial/final
+    neighbor and forwarding state. This phase sends no probe traffic.
+    """
+    directory = Path(session["directory"])
+    report["kernel_arp_settings"] = read_kernel_arp_settings(tgen, fabric, states)
+    capture._write_json(directory / "kernel_arp_settings.json", report["kernel_arp_settings"])
+    before_forwarding = read_forwarding_state(tgen, fabric, states)
+    capture.capture_mark(session, "ring_baseline_start")
+    time.sleep(LIVE_RING_BASELINE_SECONDS)
+    start = capture.capture_mark(session, "mobility_start")
+    move = {
+        "hosts": list(LIVE_RING_HOSTS), "before_hosts": states, "after_hosts": [],
+        "start_epoch": start["timestamp_epoch"], "announcement_epoch": start["timestamp_epoch"],
+        "announcement_source": "Linux arp_notify during live MAC change",
+        "controller_pings": [], "forwarding_before_move": before_forwarding,
+    }
+    report["pairs"].append(move)
+    session["experiment"]["moves"].append(move)
+    # Rotate the addresses, then check what each slot actually owns.
+    after = rotate_live_ring(tgen, session, states)
+    move["after_hosts"] = after
+    mark = capture.capture_mark(session, "all_ring_exchanges_complete")
+    move["exchange_end_epoch"] = mark["timestamp_epoch"]
+    for state in after:
+        observed = fabric._mobility_host_state(tgen, state["host"])
+        assert observed == state, "Unexpected identity on " + state["host"]
+    report["identity_moves"] = len(after)
+    time.sleep(LIVE_RING_OBSERVATION_SECONDS)
+    move["macs_at_end"] = fabric._mobility_snapshot(tgen, after)
+    move["kernel_after_observation"] = read_host_kernel_neighbors(tgen, fabric, after)
+    move["forwarding_at_end"] = read_forwarding_state(tgen, fabric, after)
+    end = capture.capture_mark(session, "ring_observation_end")
+    move["end_epoch"] = end["timestamp_epoch"]
+
+
 def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="garp"):
     """Run the offline experiment inside the MAIN test's already-started fabric.
 
@@ -760,15 +859,16 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
             or tears down another topology.
         fabric: Main test module (sys.modules[__name__]), supplying existing
             host-state/MAC/session helpers. This avoids importing test modules.
-        host_pairs: List of (first_name, second_name) pairs. Default host11/21,
-            host12/22. Both identities move; topology is not limited to 8 hosts.
-            GARP mode exchanges the selected pairs as one phase, so each host
-            must occur in only one pair.
+        host_pairs: Optional (first_name, second_name) pairs for the paired
+            methods. Defaults to host11/21 and host12/22. live_ring uses the
+            fixed host11/21/31/41 rotation instead.
         announcement_method (str): "garp" enables host arp_notify=1 and leaf
             arp_accept=1, then relies on Linux's automatic GARP during exchange.
             After ALL selected pairs move and a two-second checkpoint, each
             moved host pings the controller once. No manual ARP or baseline
-            ping is sent. "two_gateway_arps" keeps the two
+            ping is sent. "live_ring" uses early leaf arp_accept from topology
+            setup and rotates four hosts with automatic GARP and no probes
+            after moving. "two_gateway_arps" keeps the two
             normal gateway requests with a 0.5-second gap/readiness check.
             For example, pass announcement_method="two_gateway_arps" to compare
             against the default GARP run. Use a fresh topology for each method
@@ -782,22 +882,25 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
         reads state after two seconds, then pings once from each moved host.
         There is no manual GARP or pre-move ping in this capture mode.
         Two-gateway-ARP mode retains its sequential pair workflow.
-        Both observe for 15 seconds afterward and save BGP/VXLAN/access packets.
+        Each method observes for 15 seconds afterward and saves BGP/VXLAN/access packets.
         Linux may still alter neighbors because IP/MAC configuration changes;
         no neighbor entry is manually cleared or restored in the capture move.
     """
-    if announcement_method not in ("garp", "two_gateway_arps"):
-        raise ValueError("announcement_method must be garp or two_gateway_arps")
-    gratuitous = announcement_method == "garp"
+    if announcement_method not in ("live_ring", "garp", "two_gateway_arps"):
+        raise ValueError("announcement_method must be live_ring, garp or two_gateway_arps")
+    ring = announcement_method == "live_ring"
+    gratuitous = ring or announcement_method == "garp"
+    if ring and host_pairs is not None:
+        raise ValueError("live_ring uses its own four host slots; omit host_pairs")
     if gratuitous:
         method_description = "Automatic Linux GARP with host arp_notify=1 and robot-leaf arp_accept=1; no manual GARP or pre-move ping commands"
         explicit_arp_commands = 0
     else:
         method_description = "Two gateway ARPs with a 0.5-second minimum gap and local-learning readiness check"
         explicit_arp_commands = 2
-    if host_pairs is None:
+    if not ring and host_pairs is None:
         host_pairs = [("host11", "host21"), ("host12", "host22")]
-    if gratuitous:
+    if gratuitous and not ring:
         selected_hosts = set()
         for first_name, second_name in host_pairs:
             for name in (first_name, second_name):
@@ -805,14 +908,23 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
                     raise ValueError("Each host must occur in only one GARP pair: " + name)
                 selected_hosts.add(name)
     states = []
-    for first, second in host_pairs:
-        states.append(fabric._mobility_host_state(tgen, first))
-        states.append(fabric._mobility_host_state(tgen, second))
+    if ring:
+        for name in LIVE_RING_HOSTS:
+            states.append(fabric._mobility_host_state(tgen, name))
+    else:
+        for first, second in host_pairs:
+            states.append(fabric._mobility_host_state(tgen, first))
+            states.append(fabric._mobility_host_state(tgen, second))
     robot_states = read_robot_host_states(tgen, fabric)
     # Check sessions before either experiment starts; this sends no host traffic.
     fabric._mobility_wait(fabric._mobility_check_sessions, (tgen,), timeout=45)
     readiness = None
-    if not gratuitous:
+    if ring:
+        # Prime the old attachments before capture, as in Yifan's regression.
+        fabric._prime_host_adjacencies(tgen)
+        enable_kernel_arp_settings(tgen, fabric, states)
+        readiness = wait_for_stability(tgen, fabric, states, stable_seconds=2)
+    elif not gratuitous:
         # Keep the older comparison mode's pre-capture preparation.
         fabric._mobility_send_gateway_arp(tgen, states)
         fabric._mobility_wait(fabric._mobility_check_controller, (tgen, states))
@@ -822,7 +934,15 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
         tgen, spine_names=list(fabric.SPINES), leaf_names=list(fabric.LEAVES),
         capture_filter="tcp port 179 or udp port 4789",
     )
-    if gratuitous:
+    exchange_order = "remove both old IPs, add both new IPs, change both MACs, restore default routes"
+    if ring:
+        sequence_description = (
+            "Clockwise live ring across four leaves with arp_notify=1, arp_accept=1 "
+            "and automatic GARP; passive observation after the move"
+        )
+        exchange_order = "remove all old IPv4 addresses, assign all new IPs and default routes, then change all MACs"
+        controller_ping_commands = 0
+    elif gratuitous:
         sequence_description = method_description + "; wait five quiet seconds, exchange ALL selected pairs without flushing neighbors, wait two seconds, then ping the controller once from each moved host"
         after_announcement_wait = 2
         controller_ping_commands = 1
@@ -835,10 +955,16 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
                              "arp_commands_per_host": explicit_arp_commands,
                              "controller_pings_per_host": controller_ping_commands,
                              "host_neighbor_flush": False,
-                             "exchange_order": "remove both old IPs, add both new IPs, change both MACs, restore default routes",
+                             "exchange_order": exchange_order,
                              "controller_ip": controller_ip,
                              "moves": [], "before_hosts": states, "vtep_leaves": {}}
-    if not gratuitous:
+    if ring:
+        session["experiment"]["ring_hosts"] = list(LIVE_RING_HOSTS)
+        session["experiment"]["pre_move_wait_seconds"] = LIVE_RING_BASELINE_SECONDS
+        session["experiment"]["post_move_observation_seconds"] = LIVE_RING_OBSERVATION_SECONDS
+        session["experiment"]["host_arp_notify"] = 1
+        session["experiment"]["robot_leaf_arp_accept"] = 1
+    elif not gratuitous:
         session["experiment"]["arp_to_ping_wait_seconds"] = after_announcement_wait
         session["experiment"]["arp_retry_delay_seconds"] = ARP_RETRY_DELAY_SECONDS
         session["experiment"]["arp_retry_timeout_seconds"] = ARP_RETRY_TIMEOUT_SECONDS
@@ -866,9 +992,12 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
             add_access_captures(tgen, session, robot_states)
         else:
             add_access_captures(tgen, session, states)
+        if readiness is not None:
             capture._write_json(directory / "readiness.json", readiness)
         time.sleep(1)
-        if gratuitous:
+        if ring:
+            run_live_ring_sequence(tgen, fabric, session, report, states)
+        elif gratuitous:
             # Kernel GARP occurs during exchange; explicit pings wait for ALL moves.
             run_garp_mobility_sequence(tgen, fabric, session, report, host_pairs, robot_states)
         else:
@@ -896,7 +1025,7 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
     assert len(session["captures"][1]["interfaces"]) == len(fabric.LEAVES)
     with open(summary["events_csv"], newline="", encoding="utf-8") as stream:
         type2_events = list(csv.DictReader(stream))
-    if gratuitous:
+    if gratuitous and not ring:
         assert report["before_mobility_pings"] == []
         assert len(report["after_mobility_pings"]) == report["identity_moves"]
         for ping in report["after_mobility_pings"]:
@@ -907,10 +1036,13 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
     for pair in report["pairs"]:
         start = _epoch_decimal(pair["announcement_epoch"])
         end = _epoch_decimal(pair["end_epoch"])
-        first_ping = _epoch_decimal(pair["controller_pings"][0]["started_epoch"])
+        first_ping = None
+        if pair["controller_pings"]:
+            first_ping = _epoch_decimal(pair["controller_pings"][0]["started_epoch"])
         pair["observed_gateway_arp_requests"] = {}
         pair["observed_garp_requests"] = {}
         pair["observed_gateway_arp_requests_before_ping"] = {}
+        pair["advertisements_by_mac"] = {}
         for state in pair["after_hosts"]:
             requests = 0
             requests_before_ping = 0
@@ -930,14 +1062,27 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
             pair["observed_gateway_arp_requests"][state["mac"]] = requests
             pair["observed_garp_requests"][state["mac"]] = garps
             pair["observed_gateway_arp_requests_before_ping"][state["mac"]] = requests_before_ping
+            address = state["ip"].split("/")[0]
+            mac_only, mac_ip = set(), set()
+            for row in type2_events:
+                when = _epoch_decimal(row["timestamp_epoch"])
+                if (row["event"] != "advertisement" or row["transmission"] != "leaf_originated"
+                        or row["sender"] != state["leaf"] or row["mac"] != state["mac"]
+                        or not start <= when <= end):
+                    continue
+                if row["ip"] == address:
+                    mac_ip.add(row["receiver"])
+                elif not row["ip"]:
+                    mac_only.add(row["receiver"])
+            pair["advertisements_by_mac"][state["mac"]] = {
+                "mac_only_to": sorted(mac_only), "mac_ip_to": sorted(mac_ip),
+            }
     capture._write_json(directory / "mobility_report.json", report)
     for pair in report["pairs"]:
         for ping in pair["controller_pings"]:
             assert ping["return_code"] == 0, (
                 "Host-to-controller ping failed for " + ping["ip"] + "; inspect " + ping["log_path"]
             )
-        start = _epoch_decimal(pair["announcement_epoch"])
-        end = _epoch_decimal(pair["end_epoch"])
         for state in pair["after_hosts"]:
             if gratuitous:
                 assert pair["observed_garp_requests"][state["mac"]] >= 1, (
@@ -956,16 +1101,13 @@ def run_capture_mobility(tgen, fabric, host_pairs=None, announcement_method="gar
             assert isinstance(neighbors, dict) and address in neighbors.get("active", []), (
                 "No local IP binding after " + announcement_method + " for " + address
             )
-            advertised_to = set()
-            for row in type2_events:
-                when = _epoch_decimal(row["timestamp_epoch"])
-                if (row["event"] == "advertisement" and row["transmission"] == "leaf_originated"
-                        and row["sender"] == state["leaf"] and row["mac"] == state["mac"]
-                        and row["ip"] == address and start <= when <= end):
-                    advertised_to.add(row["receiver"])
+            advertised_to = set(pair["advertisements_by_mac"][state["mac"]]["mac_ip_to"])
             assert advertised_to == set(fabric.SPINES), "Missing new MAC/IP advertisement for " + address
     report["result"] = "passed"
-    report["note"] = sequence_description + "; host-to-controller pings, local MAC/IP bindings and Type-2 advertisements passed validation."
+    validation = "local MAC/IP bindings and Type-2 advertisements passed validation"
+    if not ring:
+        validation += ", including host-to-controller ping checks"
+    report["note"] = sequence_description + "; " + validation + "."
     capture._write_json(directory / "mobility_report.json", report)
     share_result_permissions(directory)
     return summary

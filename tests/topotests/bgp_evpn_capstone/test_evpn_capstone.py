@@ -25,7 +25,8 @@ carried over the same sessions with explicit route-targets so that routes
 import correctly across the different leaf ASNs.
 
 The original eight tests validate fabric bring-up and EVPN route exchange.
-The final capture test moves selected robot identities using one of two methods:
+The final capture test defaults to a four-leaf, live GARP rotation.
+The paired comparison methods are also available:
   * automatic kernel GARP with arp_notify=1 / arp_accept=1, then controller pings
     after ALL exchanges and a two-second state checkpoint;
   * two normal gateway ARPs separated by the local-learning readiness check.
@@ -130,6 +131,7 @@ VISUALIZER_URL = os.environ.get("VISUALIZER_URL", "http://127.0.0.1:5000")
 ENABLE_LIVE_ROUTE_GRAPH = (
     os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "true").lower() == "true"
 )
+MOBILITY_ANNOUNCEMENT_METHOD = os.environ.get("MOBILITY_ANNOUNCEMENT_METHOD", "live_ring")
 ROUTE_SAMPLE_INTERVAL = max(
     0.5, float(os.environ.get("ROUTE_SAMPLE_INTERVAL_SECONDS", "1.0"))
 )
@@ -303,6 +305,11 @@ def setup_module(mod):
     for leaf, spec in LEAVES.items():
         logger.info("Programming EVPN dataplane on %s", leaf)
         _setup_leaf_dataplane(tgen, leaf, spec)
+        if MOBILITY_ANNOUNCEMENT_METHOD == "live_ring" and spec["l2vni"] == 1000:
+            # Match the live-ring baseline: accept GARP before host discovery.
+            tgen.net[leaf].cmd_raises(
+                "sysctl -w net.ipv4.conf.{}.arp_accept=1".format(spec["l2br"])
+            )
 
     # Fix host MAC addresses to match the diagram.
     for spec in LEAVES.values():
@@ -965,12 +972,10 @@ def _mobility_check_controller(tgen, host_states):
 def test_evpn_type2_mobility_capture():
     """Capture only after the main tests and an explicit stable readiness check.
 
-    Records BGP/VXLAN on all leaf/spine links. Default GARP mode enables host
-    arp_notify=1 and robot-leaf arp_accept=1, waits five seconds, exchanges
-    ALL selected pairs, and reads state after two seconds. Each moved host
-    then pings the controller once. No manual GARP or pre-move ping is used;
-    the kernel generates any announcements during identity exchange.
-    MOBILITY_ANNOUNCEMENT_METHOD=two_gateway_arps retains the two-request mode.
+    Records BGP/VXLAN on all leaf/spine links. The default live_ring method
+    rotates four identities with eth0 up and observes their automatic GARPs
+    without post-move probes. Select garp or two_gateway_arps to run the
+    paired comparison methods, which both ping the controller after moving.
     The original fabric checks run first; no earlier test moves robot identities.
     Builds analysis/type2_timeline.html AFTER captures stop. See
     EVPN_PACKET_CAPTURE.md for parameters, packet counts and run instructions.
@@ -982,9 +987,8 @@ def test_evpn_type2_mobility_capture():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
     # The helper uses existing topology readers, without building another fabric.
-    announcement_method = os.environ.get("MOBILITY_ANNOUNCEMENT_METHOD", "garp")
     capture_mobility.run_capture_mobility(
-        tgen, sys.modules[__name__], announcement_method=announcement_method
+        tgen, sys.modules[__name__], announcement_method=MOBILITY_ANNOUNCEMENT_METHOD
     )
 
 

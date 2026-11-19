@@ -1,7 +1,9 @@
 # EVPN mobility capture: supported methods
 
 The main suite keeps the original eight fabric checks and one mobility capture
-case, `test_evpn_type2_mobility_capture`. The capture case reuses the topology created by the main suite.
+case, `test_evpn_type2_mobility_capture`. There are no preceding mobility tests
+and no separate duplicate-MAC or capture test module. The capture case reuses
+the topology created by the main suite.
 
 ## Run a method
 
@@ -9,20 +11,41 @@ Inside the existing container:
 
 ```bash
 cd /home/frr/frr/tests/topotests
-sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=garp pytest -s -q bgp_evpn_capstone/test_evpn_capstone.py
+sudo -E pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
 
-To compare the two-ARP method, finish the first pytest session and start a new
-one so each method uses a fresh topology:
+Use a fresh pytest session to run either paired comparison method:
 
 ```bash
-sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=two_gateway_arps pytest -s -q bgp_evpn_capstone/test_evpn_capstone.py
+sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=garp pytest -s bgp_evpn_capstone/test_evpn_capstone.py
+sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=two_gateway_arps pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
 
-`garp` is the default. These are the only supported announcement methods.
+`live_ring` is the default on `capstone_demo`.
 Run the full main suite before interpreting an experiment; its original checks
 establish initial sessions, host adjacencies and routes. Each full run collects
 nine tests. `--pause-at-end` pauses before teardown for manual inspection.
+
+## Live four-leaf rotation (`live_ring`)
+
+This mode adapts the `live` movement in `dev/yifansun` to the existing offline
+capture. It rotates `host11 → host21 → host31 → host41 → host11` once. Each IP/MAC
+pair moves together to the next leaf, while the host namespaces stay attached
+to their original switch ports.
+
+1. Enable `arp_accept=1` on each robot leaf during setup. Before capture,
+   prime the existing adjacencies, enable host `arp_notify=1`, and check the
+   baseline routes. The initial discovery can generate traffic.
+2. Start the existing BGP/VXLAN and host access captures. Leave `eth0` up and
+   run three stages across the four namespaces. Clear all old IPv4 addresses,
+   then assign all new IPv4 addresses and default routes, then set all new MAC
+   addresses. Each stage completes before the next stage starts.
+3. Observe the automatic GARPs and Type-2 updates for 15 seconds. The move and
+   observation issue zero ping, `arping`, or explicit neighbor-flush commands.
+4. Check that each expected MAC is local on its new leaf, has an active local
+   IP/MAC binding, and was advertised with its IP to both spines. The result
+   records which spines saw each route form in `advertisements_by_mac` and
+   includes the final forwarding snapshot for inspection.
 
 ## Settings enabled, then ping (`garp`)
 
@@ -72,14 +95,15 @@ This method keeps its sequential pair workflow:
    host, and observe for 15 seconds. Then process the next pair.
 
 This method does not enable the automatic-GARP sysctls. Its two ARPs are normal
-requests for the gateway, not self-targeted GARP. Both supported methods retain
+requests for the gateway, not self-targeted GARP. All methods retain
 the installed remote-L2-neighbor FRR patch and avoid an explicit host-cache flush.
 
 ## Validation and interpreting success
 
-Both methods require correct final local MAC/IP bindings, new MAC/IP Type-2
-advertisements toward both spines, and successful host-to-controller pings.
-The settings method additionally requires captured automatic GARP and checks
+All methods require correct final local MAC/IP bindings and new MAC/IP Type-2
+advertisements toward both spines. The paired methods also require successful
+host-to-controller pings. Both GARP methods require captured automatic GARP.
+The paired settings-and-ping method checks
 that every exchange completed before any moved-host ping. The two-ARP method
 requires two captured gateway requests per moved host before its ping phase.
 
@@ -94,7 +118,7 @@ post-ping snapshots, ARP arrivals and Type-2/VXLAN timestamps.
 
 BGP and VXLAN are captured on every configured leaf-spine link, once at the
 spine end, in both directions (`tcp port 179 or udp port 4789`). ARP/ICMP is
-captured on robot access ports: all robot ports for the settings method and
+captured on robot access ports: all robot ports for the GARP methods and
 selected moved-host ports for the two-ARP method.
 
 `analysis/type2_timeline.html` is generated AFTER capture finishes. Its combined
@@ -161,7 +185,7 @@ Results use the existing checkout bind mount:
     *.pdml, *_tshark.log
 ```
 
-My VM path is `/home/roy/frr/capstone_results/`. A teammate who mounting
+Roy's VM path is `/home/roy/frr/capstone_results/`. A teammate mounting
 `~/src/frr` gets `~/src/frr/capstone_results/`. Missing result roots are created;
 no image rebuild, container recreation, new mount or docker cp is required.
 Ownership follows the mounted checkout owner. Result directories use mode 777
@@ -188,3 +212,10 @@ pairs, for example `[("host11", "host21"), ("host12", "host22")]`.
 | `read_forwarding_state(tgen, fabric, states)` | Read kernel VRF routes, neighbors and bridge FDBs, including leaf5. |
 | `decode_arp_arrivals(session)` | Decode captured host requests into the arrival CSV and timeline markers. |
 | `decode_vxlan_packets(session)` | Decode outer/inner packet fields into the VXLAN CSV. |
+
+Offline software checks do not create a topology:
+
+```bash
+cd /home/frr/frr/tests/topotests/bgp_evpn_capstone
+python3 -m unittest capture_decoder_checks type2_report_checks offline_capture_checks result_storage_checks
+```
