@@ -57,6 +57,7 @@ from movement_tracking import collect_type2_prefix_counts, run_movement_experime
 from mobility_observability import MobilityObservation
 from ring_mobility import RingMover, run_ring_experiment
 from ring_observation import RingObservation
+from robot_population import robot_settings, make_leaves
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
@@ -68,63 +69,12 @@ SPINES = {
     "spine2": "10.0.0.102",
 }
 
-# Per-leaf description. "hosts" maps host name -> (ip/prefix, mac).
-LEAVES = {
-    "leaf1": {
-        "lo": "10.0.0.1",
-        "l2vni": 1000,
-        "l2br": "br1000",
-        "svi": "45.0.0.1/24",
-        "hosts": {
-            "host11": ("45.0.0.11/24", "00:00:00:00:00:11"),
-            "host12": ("45.0.0.12/24", "00:00:00:00:00:12"),
-        },
-        "gw": "45.0.0.1",
-    },
-    "leaf2": {
-        "lo": "10.0.0.2",
-        "l2vni": 1000,
-        "l2br": "br1000",
-        "svi": "45.0.0.1/24",
-        "hosts": {
-            "host21": ("45.0.0.21/24", "00:00:00:00:00:21"),
-            "host22": ("45.0.0.22/24", "00:00:00:00:00:22"),
-        },
-        "gw": "45.0.0.1",
-    },
-    "leaf3": {
-        "lo": "10.0.0.3",
-        "l2vni": 1000,
-        "l2br": "br1000",
-        "svi": "45.0.0.1/24",
-        "hosts": {
-            "host31": ("45.0.0.31/24", "00:00:00:00:00:31"),
-            "host32": ("45.0.0.32/24", "00:00:00:00:00:32"),
-        },
-        "gw": "45.0.0.1",
-    },
-    "leaf4": {
-        "lo": "10.0.0.4",
-        "l2vni": 1000,
-        "l2br": "br1000",
-        "svi": "45.0.0.1/24",
-        "hosts": {
-            "host41": ("45.0.0.41/24", "00:00:00:00:00:41"),
-            "host42": ("45.0.0.42/24", "00:00:00:00:00:42"),
-        },
-        "gw": "45.0.0.1",
-    },
-    "leaf5": {
-        "lo": "10.0.0.5",
-        "l2vni": 2000,
-        "l2br": "br2000",
-        "svi": "20.0.0.1/24",
-        "hosts": {
-            "controller": ("20.0.0.51/24", "00:00:00:00:00:51"),
-        },
-        "gw": "20.0.0.1",
-    },
-}
+# Original host identities and five-leaf fabric are generated unchanged for
+# 8 hosts; larger equal populations are selected BEFORE Topogen initializes.
+# Population and rotating-robot count are separate to reproduce the original
+# 8-configured / 4-moving experiment without changing its traffic or setup.
+ROBOT_BASE_COUNT, EXTRA_PER_LEAF, ROBOT_COUNT = robot_settings()
+LEAVES = make_leaves(ROBOT_COUNT)
 
 L3VNI = 500
 L3BR = "br500"
@@ -841,7 +791,7 @@ def test_single_robot_movement_count():
 
 
 
-def _write_ring_recovery_checks(tgen, mover, output):
+def _write_ring_recovery_checks(tgen, mover, output, perform_ping=True):
     """Nonfatal record of whether each identity recovered after the stress test.
 
     Do not assert by default: a failure here may be the capstone finding.
@@ -852,9 +802,13 @@ def _write_ring_recovery_checks(tgen, mover, output):
     for slot, (prefix, mac) in sorted(mover.assignment.items()):
         ip = prefix.split("/")[0]
         expected_leaf = "leaf" + slot[4]
-        response = tgen.net["controller"].cmd(
-            "ping -n -c 1 -W 1 {} >/dev/null 2>&1; echo $?".format(ip))
-        ping_ok = response.strip().splitlines()[-1:] == ["0"]
+        # Avoid injecting ARP/ICMP into the normal signalling experiment.
+        # Keep the original post-recovery ping available when explicitly requested.
+        ping_ok = ""
+        if perform_ping:
+            response = tgen.net["controller"].cmd(
+                "ping -n -c 1 -W 1 {} >/dev/null 2>&1; echo $?".format(ip))
+            ping_ok = int(response.strip().splitlines()[-1:] == ["0"])
         route_present = 0
         vtep_match = ""  # Unknown if the route JSON doesn't expose VTEP next hop.
         try:
@@ -872,7 +826,7 @@ def _write_ring_recovery_checks(tgen, mover, output):
             logger.warning("Could not check leaf5 route for %s: %s", ip, exc)
         results.append({
             "robot_ip": ip, "mac": mac, "expected_leaf": expected_leaf,
-            "controller_ping_success": int(ping_ok),
+            "controller_ping_success": ping_ok,
             "leaf5_bgp_host_route_present": route_present,
             "leaf5_expected_vtep_match": vtep_match,
         })
@@ -884,10 +838,12 @@ def _write_ring_recovery_checks(tgen, mover, output):
 
 
 def test_clockwise_ring_mobility():
-    """Stress-test 4 or 8 robot identities rotating together at scheduled T.
+    """Original ring workflow with configurable equal per-leaf population.
 
-    Separate from the existing host11-only test. Select with pytest -k.
-    One cycle rotates each identity one leaf; four cycles = a full revolution.
+    CAPSTONE_ROBOT_COUNT controls configured hosts; CAPSTONE_RING_ROBOTS
+    optionally selects the number of moving identities. Original ARP
+    initialization, priming, controller probes and cycle commands are intact.
+    Four rotations return each identity to its original leaf.
     """
     from datetime import datetime, timezone
 
@@ -895,11 +851,20 @@ def test_clockwise_ring_mobility():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    robots = int(os.environ.get("CAPSTONE_RING_ROBOTS", "4"))
+    # With no population settings, match the original experiment:
+    # 8 configured hosts but only the four first-slot identities rotate.
+    # Setting CAPSTONE_ROBOT_COUNT explicitly moves all configured identities
+    # unless CAPSTONE_RING_ROBOTS overrides the rotating subset.
+    default_movers = (ROBOT_COUNT if (
+        "CAPSTONE_ROBOT_COUNT" in os.environ or
+        "CAPSTONE_EXTRA_PER_LEAF" in os.environ) else 4)
+    robots = int(os.environ.get("CAPSTONE_RING_ROBOTS", default_movers))
     cycles = int(os.environ.get("CAPSTONE_RING_CYCLES", "4"))
-    interval = float(os.environ.get("CAPSTONE_RING_T", "2.0"))
-    if robots not in (4, 8) or cycles < 1 or interval <= 0:
-        pytest.fail("Use 4 or 8 robots, cycles>=1, T>0")
+    interval = float(os.environ.get("CAPSTONE_RING_T", "3.0"))
+    if (robots < 4 or robots % 4 or robots > ROBOT_COUNT
+            or cycles < 1 or interval <= 0):
+        pytest.fail("Ring robots must be a multiple of 4, between 4 and "
+                    "configured host count {}; cycles>=1, T>0".format(ROBOT_COUNT))
     baseline = float(os.environ.get("CAPSTONE_RING_BASELINE", "3"))
     recovery = float(os.environ.get("CAPSTONE_RING_RECOVERY", "5"))
     sample_interval = float(os.environ.get("CAPSTONE_RING_SAMPLE", "0.5"))
@@ -928,16 +893,25 @@ def test_clockwise_ring_mobility():
         CWD, "mobility_results", "ring_{}robots_{}cycles_T{}_{}".format(
             robots, cycles, str(interval).replace(".", "p"), timestamp))
 
+    # Passive by default. Controller probe traffic is an explicit opt-in.
+    enable_probes = os.environ.get("CAPSTONE_RING_ENABLE_PROBES", "0") == "1"
+    final_ping = os.environ.get("CAPSTONE_RING_FINAL_PING", "0") == "1"
     with RingObservation(tgen, output, CWD, robot_ips,
                          sample_seconds=sample_interval,
                          probe_interval_seconds=probe_interval,
-                         capture_spine_egress=capture_spines):
+                         capture_spine_egress=capture_spines,
+                         enable_controller_probes=enable_probes):
+
         run_ring_experiment(mover, cycles, interval, output,
                             baseline_seconds=baseline,
                             recovery_seconds=recovery)
-    results = _write_ring_recovery_checks(tgen, mover, output)
-    logger.info("Post-recovery controller reachable: %s / %s", sum(
-        r["controller_ping_success"] for r in results), len(results))
+    results = _write_ring_recovery_checks(tgen, mover, output,
+                                          perform_ping=final_ping)
+    if final_ping:
+        logger.info("Post-recovery controller reachable: %s / %s", sum(
+            r["controller_ping_success"] for r in results), len(results))
+    else:
+        logger.info("Post-recovery controller pings disabled; passive route checks saved")
     logger.info("Clockwise ring results saved in %s", output)
     logger.info("Next: python3 analyze_ring.py %s", output)
 

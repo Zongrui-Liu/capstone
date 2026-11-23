@@ -52,12 +52,19 @@ def plot(folder):
     axes[0].set_ylabel("Type-2 NLRIs / bin")
     axes[0].legend(loc="upper right", fontsize=9)
 
-    axes[1].plot(x, [num(r, "leaf5_total_evpn_prefix_count") for r in series],
-                 marker=".", label="All EVPN prefixes (leaf5)")
-    axes[1].plot(x, [num(r, "leaf5_type2_prefix_count") for r in series],
-                 label="Type-2 prefixes (leaf5)")
+    monitored = [leaf for leaf in ("leaf1", "leaf2", "leaf3", "leaf4", "leaf5")
+                 if "{}_type2_prefix_count".format(leaf) in series[0]]
+    for leaf in monitored:
+        key = "{}_type2_prefix_count".format(leaf)
+        axes[1].plot(x, [num(r, key) for r in series],
+                     marker=".", markersize=3,
+                     label="Type-2 prefixes ({})".format(leaf))
+    # Preserve the original leaf5 total-EVPN reference line.
+    if "leaf5_total_evpn_prefix_count" in series[0]:
+        axes[1].plot(x, [num(r, "leaf5_total_evpn_prefix_count") for r in series],
+                     linestyle="--", alpha=0.6, label="All EVPN (leaf5)")
     axes[1].set_ylabel("BGP EVPN prefixes")
-    axes[1].legend(loc="upper right", fontsize=9)
+    axes[1].legend(loc="upper right", fontsize=8, ncol=2)
 
     axes[2].plot(x, [num(r, "bgp_tcp_sendq_max_bytes") for r in series],
                  marker=".", label="BGP TCP Send-Q, max/bin")

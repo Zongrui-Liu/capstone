@@ -94,8 +94,12 @@ def main(folder, bin_seconds=0.5):
 
     result = []
     running_adv = running_wd = 0
-    previous_routes = {"leaf5_total_evpn_prefix_count": "",
-                       "leaf5_type2_prefix_count": ""}
+    # Discover all sampled leaves. Archived runs with only leaf5 keep working.
+    route_columns = ["{}_type2_prefix_count".format(leaf)
+                     for leaf in ("leaf1", "leaf2", "leaf3", "leaf4", "leaf5")
+                     if "{}_type2_prefix_count".format(leaf) in fabric[0]]
+    previous_routes = {key: "" for key in route_columns}
+    previous_routes["leaf5_total_evpn_prefix_count"] = ""
     for idx, count in enumerate(counts):
         running_adv += count["advertisement"]
         running_wd += count["withdrawal"]
@@ -120,7 +124,6 @@ def main(folder, bin_seconds=0.5):
             "robot_local_withdrawals": count["robot_local_origin_withdrawal"],
             "robot_propagated_advertisements": count["robot_propagated_advertisement"],
             "robot_propagated_withdrawals": count["robot_propagated_withdrawal"],
-            "leaf5_type2_prefix_count": previous_routes["leaf5_type2_prefix_count"],
             "leaf5_total_evpn_prefix_count": previous_routes["leaf5_total_evpn_prefix_count"],
             "bgp_tcp_sendq_max_bytes": qsend,
             "bgp_tcp_recvq_max_bytes": qrecv,
@@ -129,6 +132,7 @@ def main(folder, bin_seconds=0.5):
             "probes_failed": p["failed"],
             "probe_loss_pct": "" if not p["sent"] else round(100 * p["failed"] / p["sent"], 2),
         }
+        row.update({key: previous_routes[key] for key in route_columns})
         result.append(row)
     write(folder / "ring_timeseries.csv", result, list(result[0]))
 

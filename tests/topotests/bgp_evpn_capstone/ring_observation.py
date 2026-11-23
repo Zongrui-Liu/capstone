@@ -41,7 +41,7 @@ def parse_ss_queues(output):
 class RingObservation:
     def __init__(self, tgen, folder, script_dir, robot_ips,
                  sample_seconds=0.5, probe_interval_seconds=0.2,
-                 capture_spine_egress=False, enable_controller_probes=True,
+                 capture_spine_egress=False, enable_controller_probes=False,
                  capture_access_arp=False):
         self.tgen = tgen
         self.folder = Path(folder)
@@ -155,7 +155,8 @@ class RingObservation:
         path = self.folder / "fabric_samples.csv"
         fields = ["timestamp_epoch", "elapsed_seconds", "bgp_tcp_recvq_bytes_total",
                   "bgp_tcp_sendq_bytes_total", "bgp_tcp_established_sockets",
-                  "leaf5_type2_prefix_count", "leaf5_total_evpn_prefix_count"]
+                  "leaf5_type2_prefix_count", "leaf5_total_evpn_prefix_count"] + [
+                      "{}_type2_prefix_count".format(leaf) for leaf in ROBOT_LEAVES]
         with path.open("w", newline="", buffering=1) as f:
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
@@ -172,26 +173,38 @@ class RingObservation:
                     except Exception as exc:
                         if len(self.sample_errors) < 20:
                             self.sample_errors.append("ss {}: {}".format(router, exc))
-                route2 = route_all = ""
+                # Five sequential, read-only RIB queries; no extra host traffic.
+                # A failure on one leaf leaves that cell blank rather than
+                # suppressing the other leaves' data.
+                route2 = {leaf: "" for leaf in (*ROBOT_LEAVES, "leaf5")}
+                for leaf in route2:
+                    try:
+                        response = self.tgen.gears[leaf].vtysh_cmd(
+                            "show bgp l2vpn evpn route type macip json", isjson=True)
+                        route2[leaf] = response.get("numPrefix", "")
+                    except Exception as exc:
+                        if len(self.sample_errors) < 20:
+                            self.sample_errors.append("{} Type-2: {}".format(leaf, exc))
+                route_all = ""
                 try:
-                    r2 = self.tgen.gears["leaf5"].vtysh_cmd(
-                        "show bgp l2vpn evpn route type macip json", isjson=True)
                     ra = self.tgen.gears["leaf5"].vtysh_cmd(
                         "show bgp l2vpn evpn route json", isjson=True)
-                    route2 = r2.get("numPrefix", "")
                     route_all = ra.get("numPrefix", "")
                 except Exception as exc:
                     if len(self.sample_errors) < 20:
-                        self.sample_errors.append("leaf5 route: " + str(exc))
-                writer.writerow({
+                        self.sample_errors.append("leaf5 all EVPN: " + str(exc))
+                row = {
                     "timestamp_epoch": "{:.6f}".format(t0),
                     "elapsed_seconds": round(t0 - self.started_epoch, 6),
                     "bgp_tcp_recvq_bytes_total": received,
                     "bgp_tcp_sendq_bytes_total": sent,
                     "bgp_tcp_established_sockets": sessions,
-                    "leaf5_type2_prefix_count": route2,
+                    "leaf5_type2_prefix_count": route2["leaf5"],
                     "leaf5_total_evpn_prefix_count": route_all,
-                })
+                }
+                row.update({"{}_type2_prefix_count".format(leaf): route2[leaf]
+                            for leaf in ROBOT_LEAVES})
+                writer.writerow(row)
                 f.flush()
                 self.sample_count += 1
                 self.stop_event.wait(max(0.0, self.sample_seconds - (time.time() - t0)))

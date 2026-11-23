@@ -18,11 +18,17 @@ RINGS = (
 
 def active_rings(robot_count):
     if robot_count == 2:
-        # Diagnostic only: reproduce the teammate's host11 <-> host21 swap.
+        # Preserve the original two-host diagnostic mode.
         return (("host11", "host21"),)
-    if robot_count not in (4, 8):
-        raise ValueError("robot_count must be 2, 4 or 8")
-    return RINGS[: robot_count // 4]
+    if robot_count < 4 or robot_count % 4:
+        raise ValueError("robot_count must be 2 or a multiple of four")
+    if robot_count in (4, 8):
+        # The original legacy ring tuple and order are unchanged.
+        return RINGS[:robot_count // 4]
+    return tuple(
+        tuple("host{}{}".format(leaf, index) for leaf in range(1, 5))
+        for index in range(1, robot_count // 4 + 1)
+    )
 
 
 def _write_csv(path, rows, columns):
@@ -86,7 +92,7 @@ class RingMover:
 
     def _parallel(self, fn):
         results = {}
-        with ThreadPoolExecutor(max_workers=len(self.slots)) as pool:
+        with ThreadPoolExecutor(max_workers=min(32, len(self.slots))) as pool:
             futures = {pool.submit(fn, host): host for host in self.slots}
             for future in as_completed(futures):
                 results[futures[future]] = future.result()
