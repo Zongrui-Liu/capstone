@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 
+
 ROBOT_LEAVES = ("leaf1", "leaf2", "leaf3", "leaf4")
 SPINES = ("spine1", "spine2")
 
@@ -25,16 +26,16 @@ def parse_ss_queues(output):
     receive = send = connections = 0
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) < 5 or parts[0] != "ESTAB":
+        # ss with a state filter may omit the state column entirely.
+        if parts and parts[0] == "ESTAB":
+            parts = parts[1:]
+        if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
             continue
-        if parts[3].rsplit(":", 1)[-1] != "179" and parts[4].rsplit(":", 1)[-1] != "179":
+        if parts[2].rsplit(":", 1)[-1] != "179" and parts[3].rsplit(":", 1)[-1] != "179":
             continue
-        try:
-            receive += int(parts[1])
-            send += int(parts[2])
-            connections += 1
-        except ValueError:
-            continue
+        receive += int(parts[0])
+        send += int(parts[1])
+        connections += 1
     return receive, send, connections
 
 
@@ -42,7 +43,7 @@ class RingObservation:
     def __init__(self, tgen, folder, script_dir, robot_ips,
                  sample_seconds=0.5, probe_interval_seconds=0.2,
                  capture_spine_egress=False, enable_controller_probes=False,
-                 capture_access_arp=False):
+                 capture_access_arp=False, capture_leaf_arp=False, tcp_queue_seconds=0):
         self.tgen = tgen
         self.folder = Path(folder)
         self.script_dir = Path(script_dir)
@@ -52,6 +53,7 @@ class RingObservation:
         self.capture_spine_egress = capture_spine_egress
         self.enable_controller_probes = enable_controller_probes
         self.capture_access_arp = capture_access_arp
+        self.capture_leaf_arp = capture_leaf_arp
         self.arp_captures = []
         self.processes = []
         self.open_files = []
@@ -60,6 +62,10 @@ class RingObservation:
         self.sampler = None
         self.sample_errors = []
         self.sample_count = 0
+        self.tcp_queue_seconds = tcp_queue_seconds
+        self.queue_thread = None
+        self.queue_errors = []
+        self.queue_count = 0
 
     def _launch(self, node, argv, stderr_path):
         handle = stderr_path.open("w")
@@ -87,8 +93,10 @@ class RingObservation:
         self.folder.mkdir(parents=True, exist_ok=True)
         if not shutil.which("tcpdump"):
             raise RuntimeError("tcpdump not found in FRR container")
-        if not shutil.which("ss"):
+        if self.tcp_queue_seconds > 0 and not shutil.which("ss"):
             raise RuntimeError("ss not found; install iproute2")
+        if self.tcp_queue_seconds < 0:
+            raise ValueError("TCP queue interval must be >= 0")
         if self.sample_seconds <= 0 or self.probe_interval_seconds <= 0:
             raise ValueError("Sampling intervals must be positive")
         try:
@@ -107,6 +115,19 @@ class RingObservation:
                     ], self.folder / (name + ".stderr"))
                     self.arp_captures.append({
                         "leaf": leaf, "interface": interface, "file": name
+                    })
+            if self.capture_leaf_arp:
+                # For arbitrary scalable robot count, record access-side ARP
+                # on ALL leaf interfaces (not only eth-hostX1).
+                for leaf in ROBOT_LEAVES:
+                    name = "arp_{}_any.pcap".format(leaf)
+                    self._launch(leaf, [
+                        "tcpdump", "-n", "-i", "any", "-Q", "in",
+                        "-s", "0", "-U", "-w", str(self.folder / name), "arp",
+                    ], self.folder / (name + ".stderr"))
+                    self.arp_captures.append({
+                        "leaf": leaf, "interface": "any", "direction": "inbound",
+                        "file": name
                     })
             if self.capture_spine_egress:
                 # Include both directed ends of ALL ten physical spine-leaf
@@ -135,17 +156,26 @@ class RingObservation:
             manifest = {
                 "captures": self.captures,
                 "arp_captures": self.arp_captures,
+                "capture_leaf_arp": self.capture_leaf_arp,
                 "probe_ips": list(self.robot_ips) if self.enable_controller_probes else [],
                 "controller_probes_enabled": self.enable_controller_probes,
                 "scope": "leaf1-4 outbound to both spines" + (
                     " AND leaf5 outbound to both spines AND spine1-2 outbound to all 5 leaves" if self.capture_spine_egress else ""),
                 "tcp_queue_note": "ss TCP Send-Q and Recv-Q bytes, NOT FRR's internal BGP queue",
                 "started_epoch": self.started_epoch,
+                "requested_sample_seconds": self.sample_seconds,
+                "prefix_sampler": "five_leaves_type2_only",
+                "tcp_queue_enabled": self.tcp_queue_seconds > 0,
+                "tcp_queue_sample_seconds": self.tcp_queue_seconds,
+                "probe_interval_seconds": self.probe_interval_seconds,
             }
             (self.folder / "capture_manifest.json").write_text(json.dumps(manifest, indent=2))
             self.stop_event.clear()
             self.sampler = threading.Thread(target=self._sample_loop, daemon=True)
             self.sampler.start()
+            if self.tcp_queue_seconds > 0:
+                self.queue_thread = threading.Thread(target=self._queue_loop, daemon=True)
+                self.queue_thread.start()
             return self
         except Exception:
             self.__exit__(None, None, None)
@@ -153,66 +183,81 @@ class RingObservation:
 
     def _sample_loop(self):
         path = self.folder / "fabric_samples.csv"
-        fields = ["timestamp_epoch", "elapsed_seconds", "bgp_tcp_recvq_bytes_total",
-                  "bgp_tcp_sendq_bytes_total", "bgp_tcp_established_sockets",
-                  "leaf5_type2_prefix_count", "leaf5_total_evpn_prefix_count"] + [
-                      "{}_type2_prefix_count".format(leaf) for leaf in ROBOT_LEAVES]
+        leaves = (*ROBOT_LEAVES, "leaf5")
+        keys = [leaf + "_type2_prefix_count" for leaf in leaves]
+        fields = ["timestamp_epoch", "elapsed_seconds", "sample_end_epoch",
+                  "sample_duration_seconds"] + keys
+        fields += [key + suffix for key in keys for suffix in ("_start_epoch", "_end_epoch")]
         with path.open("w", newline="", buffering=1) as f:
             writer = csv.DictWriter(f, fieldnames=fields)
             writer.writeheader()
             while not self.stop_event.is_set():
                 t0 = time.time()
-                received = sent = sessions = 0
-                for router in (*ROBOT_LEAVES, *SPINES, "leaf5"):
+                mono = time.monotonic()
+                row = {"timestamp_epoch": t0, "elapsed_seconds": t0-self.started_epoch}
+                for key in keys:
+                    leaf = key.split("_")[0]
+                    if self.stop_event.is_set():
+                        break
+                    cmd = "show bgp l2vpn evpn route type macip json"
+                    row[key + "_start_epoch"] = time.time()
                     try:
-                        output = self.tgen.net[router].cmd("ss -Htn state established")
-                        rq, sq, count = parse_ss_queues(output)
-                        received += rq
-                        sent += sq
-                        sessions += count
+                        response = self.tgen.gears[leaf].vtysh_cmd(cmd, isjson=True)
+                        count = response.get("numPrefix")
+                        if not isinstance(count, int) or count < 0:
+                            raise ValueError("missing/invalid numPrefix")
+                        row[key] = count
                     except Exception as exc:
+                        row[key] = ""
                         if len(self.sample_errors) < 20:
-                            self.sample_errors.append("ss {}: {}".format(router, exc))
-                # Five sequential, read-only RIB queries; no extra host traffic.
-                # A failure on one leaf leaves that cell blank rather than
-                # suppressing the other leaves' data.
-                route2 = {leaf: "" for leaf in (*ROBOT_LEAVES, "leaf5")}
-                for leaf in route2:
-                    try:
-                        response = self.tgen.gears[leaf].vtysh_cmd(
-                            "show bgp l2vpn evpn route type macip json", isjson=True)
-                        route2[leaf] = response.get("numPrefix", "")
-                    except Exception as exc:
-                        if len(self.sample_errors) < 20:
-                            self.sample_errors.append("{} Type-2: {}".format(leaf, exc))
-                route_all = ""
-                try:
-                    ra = self.tgen.gears["leaf5"].vtysh_cmd(
-                        "show bgp l2vpn evpn route json", isjson=True)
-                    route_all = ra.get("numPrefix", "")
-                except Exception as exc:
-                    if len(self.sample_errors) < 20:
-                        self.sample_errors.append("leaf5 all EVPN: " + str(exc))
-                row = {
-                    "timestamp_epoch": "{:.6f}".format(t0),
-                    "elapsed_seconds": round(t0 - self.started_epoch, 6),
-                    "bgp_tcp_recvq_bytes_total": received,
-                    "bgp_tcp_sendq_bytes_total": sent,
-                    "bgp_tcp_established_sockets": sessions,
-                    "leaf5_type2_prefix_count": route2["leaf5"],
-                    "leaf5_total_evpn_prefix_count": route_all,
-                }
-                row.update({"{}_type2_prefix_count".format(leaf): route2[leaf]
-                            for leaf in ROBOT_LEAVES})
+                            self.sample_errors.append(key + ": " + str(exc))
+                    finally:
+                        row[key + "_end_epoch"] = time.time()
+                row["sample_end_epoch"] = time.time()
+                row["sample_duration_seconds"] = time.monotonic() - mono
                 writer.writerow(row)
-                f.flush()
                 self.sample_count += 1
-                self.stop_event.wait(max(0.0, self.sample_seconds - (time.time() - t0)))
+                self.stop_event.wait(max(0.0, self.sample_seconds - (time.monotonic() - mono)))
+
+    def _queue_loop(self):
+        """Optional independent, slower socket sampler; never blocks prefix sweep."""
+        fields = ["timestamp_epoch", "elapsed_seconds", "queue_end_epoch",
+                  "queue_routers_ok", "bgp_tcp_recvq_bytes_total",
+                  "bgp_tcp_sendq_bytes_total", "bgp_tcp_established_sockets"]
+        with (self.folder / "tcp_queue_samples.csv").open("w", newline="", buffering=1) as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            while not self.stop_event.is_set():
+                t0, mono = time.time(), time.monotonic()
+                received = sent = sessions = ok = 0
+                for router in (*ROBOT_LEAVES, *SPINES, "leaf5"):
+                    if self.stop_event.is_set():
+                        break
+                    try:
+                        output = self.tgen.net[router].cmd_raises("ss -Htn state established")
+                        rq, sq, count = parse_ss_queues(output)
+                        received += rq; sent += sq; sessions += count; ok += 1
+                    except Exception as exc:
+                        if len(self.queue_errors) < 20:
+                            self.queue_errors.append("ss {}: {}".format(router, exc))
+                writer.writerow(dict(timestamp_epoch=t0, elapsed_seconds=t0-self.started_epoch,
+                    queue_end_epoch=time.time(), queue_routers_ok=ok,
+                    bgp_tcp_established_sockets=sessions if ok == 7 else "",
+                    bgp_tcp_recvq_bytes_total=received if ok == 7 and sessions else "",
+                    bgp_tcp_sendq_bytes_total=sent if ok == 7 and sessions else ""))
+                self.queue_count += 1
+                self.stop_event.wait(max(0, self.tcp_queue_seconds-(time.monotonic()-mono)))
 
     def __exit__(self, typ, exc, tb):
         self.stop_event.set()
+        sampler_still_running = False
+        queue_still_running = False
+        if self.queue_thread:
+            self.queue_thread.join(timeout=5)
+            queue_still_running = self.queue_thread.is_alive()
         if self.sampler:
             self.sampler.join(timeout=5)
+            sampler_still_running = self.sampler.is_alive()
             self.sampler = None
         for _, p in self.processes:
             if p.poll() is None:
@@ -230,5 +275,9 @@ class RingObservation:
         (self.folder / "observation_status.json").write_text(json.dumps({
             "samples": self.sample_count,
             "sample_errors": self.sample_errors,
+            "sampler_still_running_at_shutdown": sampler_still_running,
+            "queue_samples": self.queue_count,
+            "queue_errors": self.queue_errors,
+            "queue_sampler_still_running_at_shutdown": queue_still_running,
         }, indent=2))
         return False

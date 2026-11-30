@@ -880,7 +880,12 @@ def test_clockwise_ring_mobility():
     # Prime the original host identities before enabling PCAPs so the
     # baseline excludes the initial discovery burst.
     _prime_host_adjacencies(tgen)
+    post_move = os.environ.get("CAPSTONE_RING_POST_MOVE_ACTION", "none").strip().lower()
+    if post_move not in ("none", "garp", "gateway_arp", "gateway_ping"):
+        pytest.fail("CAPSTONE_RING_POST_MOVE_ACTION must be none, garp, "
+                    "gateway_arp, or gateway_ping")
     mover = RingMover(tgen, LEAVES, robots,
+                      post_move_action=post_move,
                       trigger_gateway_ping=False,
                       kernel_arp_notify=True,
                       verify_local_state=True,
@@ -896,10 +901,15 @@ def test_clockwise_ring_mobility():
     # Passive by default. Controller probe traffic is an explicit opt-in.
     enable_probes = os.environ.get("CAPSTONE_RING_ENABLE_PROBES", "0") == "1"
     final_ping = os.environ.get("CAPSTONE_RING_FINAL_PING", "0") == "1"
+    capture_arp = os.environ.get("CAPSTONE_RING_CAPTURE_ARP", "0") == "1"
+    logger.info("Ring post-movement action=%s, controller probes=%s, leaf ARP capture=%s",
+                post_move, enable_probes, capture_arp)
     with RingObservation(tgen, output, CWD, robot_ips,
                          sample_seconds=sample_interval,
                          probe_interval_seconds=probe_interval,
                          capture_spine_egress=capture_spines,
+                         capture_leaf_arp=capture_arp,
+                         tcp_queue_seconds=float(os.environ.get("CAPSTONE_RING_TCP_SAMPLE", "0")),
                          enable_controller_probes=enable_probes):
 
         run_ring_experiment(mover, cycles, interval, output,

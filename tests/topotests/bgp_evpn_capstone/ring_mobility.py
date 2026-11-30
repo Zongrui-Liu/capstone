@@ -54,7 +54,8 @@ class RingMover:
 
     def __init__(self, tgen, leaves, robot_count,
                  trigger_gateway_ping=True, kernel_arp_notify=False,
-                 verify_local_state=False, movement_mode="down_up"):
+                 verify_local_state=False, movement_mode="down_up",
+                 post_move_action=None):
         self.tgen = tgen
         self.rings = active_rings(robot_count)
         self.slots = tuple(name for ring in self.rings for name in ring)
@@ -70,6 +71,23 @@ class RingMover:
         self.assignment = identities
         self.robot_count = robot_count
         self.trigger_gateway_ping = trigger_gateway_ping
+        # None keeps the legacy RingMover behavior for OTHER tests.  The
+        # scalable ring passes an explicit action, defaulting to "none".
+        allowed = ("none", "garp", "gateway_arp", "gateway_ping")
+        if post_move_action is not None and post_move_action not in allowed:
+            raise ValueError("post_move_action must be one of: " + ", ".join(allowed))
+        self.post_move_action = post_move_action
+        self.post_move_latest = []
+        if post_move_action in ("garp", "gateway_arp"):
+            # Fail before captures start rather than silently running a no-op.
+            # All hosts share the same container filesystem.
+            try:
+                self.tgen.net[self.slots[0]].cmd_raises("command -v arping")
+            except Exception as exc:
+                raise RuntimeError(
+                    "The selected post-move mode requires iputils-arping "
+                    "inside the FRR container (apt-get install iputils-arping)"
+                ) from exc
         self.kernel_arp_notify = kernel_arp_notify
         self.verify_local_state = verify_local_state
         if movement_mode not in ("down_up", "live"):
@@ -106,6 +124,7 @@ class RingMover:
         """
         new_assignment = self.rotated()
         start = time.time()
+        self.host_timing_latest = []
 
         def verify_identity(name):
             if not self.verify_local_state:
@@ -135,7 +154,9 @@ class RingMover:
                 node.cmd_raises("ip -4 addr flush dev eth0")
                 return began
 
+            phase_start = time.monotonic()
             down_started = self._parallel(disconnect)
+            down_seconds = time.monotonic() - phase_start
 
             def program(name):
                 ip, mac = new_assignment[name]
@@ -143,18 +164,28 @@ class RingMover:
                 node.cmd_raises("ip link set dev eth0 address {}".format(mac))
                 node.cmd_raises("ip address add {} dev eth0".format(ip))
 
+            phase_start = time.monotonic()
             self._parallel(program)
+            program_seconds = time.monotonic() - phase_start
 
             def reconnect(name):
                 node = self.tgen.net[name]
                 began = time.time()
                 node.cmd_raises("ip link set dev eth0 up")
+                link_up = time.time()
                 node.cmd_raises("ip route replace default via {} dev eth0".format(
                     self.gateways[name]))
                 verify_identity(name)
-                return began
+                return began, link_up, time.time()
 
-            up_started = self._parallel(reconnect)
+            phase_start = time.monotonic()
+            up_times = self._parallel(reconnect)
+            up_seconds = time.monotonic() - phase_start
+            up_started = {name: v[0] for name, v in up_times.items()}
+            self.host_timing_latest = [dict(access_host=name, identity_ip=new_assignment[name][0].split("/")[0],
+                identity_mac=new_assignment[name][1], leaf="leaf" + name[4],
+                disconnect_start_epoch=down_started[name], link_up_command_start_epoch=v[0],
+                link_up_command_end_epoch=v[1], local_ready_epoch=v[2]) for name,v in up_times.items()]
             down_skew = round(max(down_started.values()) - min(down_started.values()), 6)
             up_skew = round(max(up_started.values()) - min(up_started.values()), 6)
         else:
@@ -189,6 +220,7 @@ class RingMover:
 
             mac_started = self._parallel(configure_new_mac)
             self._parallel(verify_identity)
+            down_seconds = program_seconds = up_seconds = ""
             down_skew = ""  # No interface-down transition in live mode.
             up_skew = ""    # No interface-up transition in live mode.
             # Stage launch skew is available in the optional timeline markers.
@@ -201,18 +233,74 @@ class RingMover:
             node.cmd("ping -n -c 1 -W 1 -I eth0 {} >/dev/null 2>&1 &".format(
                 self.gateways[name]))
 
-        # A passive regression test must not introduce ARP-producing pings.
-        # Keep the original behavior by default for stress experiments.
-        if self.trigger_gateway_ping:
-            self._parallel(announce)
+        # The scalable ring uses one explicitly selected intervention.  Do
+        # not inadvertently run the legacy ping in addition to that action.
+        self.post_move_latest = []
+        action_started = time.time()
+        if self.post_move_action is None:
+            # Unchanged behavior for legacy tests/other RingMover callers.
+            if self.trigger_gateway_ping:
+                self._parallel(announce)
+        elif self.post_move_action != "none":
+            def inject(name):
+                new_ip_cidr, new_mac = new_assignment[name]
+                ip = new_ip_cidr.split("/")[0]
+                gateway = self.gateways[name]
+                if self.post_move_action == "garp":
+                    # Unsolicited ARP *request* with SPA==TPA==robot IP.
+                    command = "arping -U -I eth0 -c 1 -w 1 {}".format(ip)
+                elif self.post_move_action == "gateway_arp":
+                    # Explicit standard ARP request, no ICMP packet.
+                    command = "arping -I eth0 -c 1 -w 1 {}".format(gateway)
+                else:  # gateway_ping
+                    # Flush cached gateway neighbor to force a fresh ARP
+                    # resolution before the single ICMP echo request.
+                    command = ("ip neigh flush dev eth0 >/dev/null 2>&1 || true; "
+                               "ping -n -c 1 -W 1 -I eth0 {}".format(gateway))
+                started = time.time()
+                # Non-zero ping/arping exit status can mean no reply, not no
+                # packet sent.  Record it but do not stop the stress test.
+                output = self.tgen.net[name].cmd(
+                    command + " 2>&1; printf '\\n__CAPSTONE_ACTION_RC__=%s\\n' \"$?\"")
+                rc = ""
+                lines = output.splitlines()
+                for line in reversed(lines):
+                    if line.startswith("__CAPSTONE_ACTION_RC__="):
+                        rc = line.split("=", 1)[1].strip()
+                        break
+                return {
+                    "access_host": name,
+                    "robot_ip": ip,
+                    "robot_mac": new_mac,
+                    "action": self.post_move_action,
+                    "gateway": gateway,
+                    "start_epoch": round(started, 6),
+                    "end_epoch": round(time.time(), 6),
+                    "exit_code": rc,
+                    "response_excerpt": output[:350].replace("\n", " "),
+                }
+            # Launch each intervention only after ALL movement interfaces
+            # have been reconfigured.  Maximum 32 concurrent actions.
+            reports = self._parallel(inject)
+            self.post_move_latest = [reports[host] for host in self.slots]
+        action_duration = time.time() - action_started
         end = time.time()
         self.assignment = new_assignment
         return {
+            "post_move_action": self.post_move_action if self.post_move_action is not None else (
+                "gateway_ping_legacy" if self.trigger_gateway_ping else "none"),
+            "post_move_attempts": len(self.post_move_latest),
+            "post_move_rc_zero": sum(r["exit_code"] == "0" for r in self.post_move_latest),
+            "post_move_rc_nonzero": sum(r["exit_code"] not in ("", "0") for r in self.post_move_latest),
+            "post_move_action_seconds": round(action_duration, 6) if self.post_move_latest else 0,
             "start_epoch": start,
             "end_epoch": end,
             "apply_seconds": round(end - start, 6),
             "local_identity_verified": int(self.verify_local_state)
                 if self.verify_local_state else "",
+            "disconnect_phase_seconds": down_seconds,
+            "program_phase_seconds": program_seconds,
+            "reconnect_verify_phase_seconds": up_seconds,
             "down_launch_skew_seconds": down_skew,
             "up_launch_skew_seconds": up_skew,
         }
@@ -239,6 +327,14 @@ def run_ring_experiment(mover, cycles, interval_seconds, output_dir,
     folder.mkdir(parents=True, exist_ok=True)
     rows = []
     position_rows = []
+    post_move_rows = []
+    host_timing_rows = []
+    host_fields = ["cycle", "access_host", "leaf", "identity_ip", "identity_mac", "disconnect_start_epoch", "link_up_command_start_epoch", "link_up_command_end_epoch", "local_ready_epoch"]
+    _write_csv(folder / "host_movement_timing.csv", host_timing_rows, host_fields)
+    post_move_columns = ["cycle", "access_host", "robot_ip", "robot_mac", "action",
+                         "gateway", "start_epoch", "end_epoch", "exit_code",
+                         "response_excerpt"]
+    _write_csv(folder / "post_move_actions.csv", post_move_rows, post_move_columns)
 
     def snapshot_positions(cycle, ts):
         for slot, (ip, mac) in sorted(mover.assignment.items()):
@@ -301,6 +397,11 @@ def run_ring_experiment(mover, cycles, interval_seconds, output_dir,
                 rows.append(row)
                 break
             rows.append(row)
+            for event in mover.post_move_latest:
+                post_move_rows.append(dict({"cycle": number}, **event))
+            _write_csv(folder / "post_move_actions.csv", post_move_rows, post_move_columns)
+            host_timing_rows.extend(dict(cycle=number, **event) for event in mover.host_timing_latest)
+            _write_csv(folder / "host_movement_timing.csv", host_timing_rows, host_fields)
             snapshot_positions(number, result["end_epoch"])
             # Flush after each cycle so partial results survive interruptions.
             _write_csv(folder / "cycle_events.csv", rows, CYCLE_COLUMNS)
@@ -315,6 +416,8 @@ def run_ring_experiment(mover, cycles, interval_seconds, output_dir,
             "planned_robot_movements": cycles * mover.robot_count,
             "completed_robot_movements": mover.robot_count * sum(r["success"] for r in rows),
             "requested_T_seconds": interval_seconds,
+            "post_move_action": mover.post_move_action if mover.post_move_action is not None
+                                else ("gateway_ping_legacy" if mover.trigger_gateway_ping else "none"),
             "baseline_epoch": baseline_epoch,
             "first_scheduled_epoch": rows[0]["start_epoch"] if rows and "start_epoch" in rows[0] else "",
             "end_epoch": time.time(),
@@ -333,6 +436,9 @@ CYCLE_COLUMNS = [
     "cycle", "robot_count", "completed_robot_movements", "requested_T_seconds",
     "scheduled_offset_seconds", "actual_offset_seconds", "schedule_lag_seconds",
     "actual_T_seconds", "success", "start_epoch", "end_epoch", "apply_seconds",
+    "disconnect_phase_seconds", "program_phase_seconds", "reconnect_verify_phase_seconds",
     "down_launch_skew_seconds", "up_launch_skew_seconds",
-    "local_identity_verified", "error",
+    "local_identity_verified", "post_move_action", "post_move_attempts",
+    "post_move_rc_zero", "post_move_rc_nonzero", "post_move_action_seconds",
+    "error",
 ]
