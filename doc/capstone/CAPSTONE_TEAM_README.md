@@ -109,27 +109,29 @@ the run. For Type-2 counts, the TShark **inside Docker** should report
 `bgp.ext_msg: TRUE`. The Ubuntu 22.04 TShark we tested missed extended BGP UPDATEs
 in some scaling captures. We verified TShark `5.0.0rc2` for this project.
 
-Check the system TShark in your container first.
-
-```bash
-docker exec -u root frr-dev runuser -u frr -- /usr/bin/tshark -G currentprefs \
-  | grep -E '^#?bgp\.ext_msg:[[:space:]]+TRUE[[:space:]]*$'
-```
-
-If this prints the preference, set `decoder=/usr` in your VM shell. You can
-also point `decoder` at another compatible installation prefix inside Docker.
-The prefix should contain `bin/tshark` and `share/wireshark`. Keep the variable
-in the same shell for Section 5.
-
-If the only output is a warning about `/usr/share/wireshark/init.lua`, use a
-compatible decoder. The Ubuntu TShark 3.6.2 on Roy's VM prints this warning and
-has no `bgp.ext_msg` preference. Roy's VM already has the verified decoder.
-If your checkout has that same installation, skip the build below and set this
-variable.
+Check for the verified decoder from your VM terminal. It is already installed
+on Roy's VM. A teammate setting up a fresh checkout can install it in the next
+step.
 
 ```bash
 decoder=/home/frr/frr/capstone_results/scaling_tools/tshark-5.0.0rc2
+
+if ! docker exec -u frr frr-dev test -x "$decoder/bin/tshark"; then
+    printf '%s\n' 'Project TShark is missing. Follow "Install the verified decoder" below.'
+elif docker exec -u root \
+    -e WIRESHARK_DATA_DIR="$decoder/share/wireshark" \
+    frr-dev runuser -u frr -- "$decoder/bin/tshark" -G currentprefs \
+    | grep -E '^#?bgp\.ext_msg:[[:space:]]+TRUE[[:space:]]*$'; then
+    printf '%s\n' 'Decoder ready for Section 5.'
+else
+    printf '%s\n' 'The decoder did not report bgp.ext_msg: TRUE. Check its installation.'
+fi
 ```
+
+If the check says `Decoder ready for Section 5`, keep `decoder` set in the same
+terminal and go to Section 5. If you already have a different compatible
+TShark build, set `decoder` in the check to its installation prefix inside
+Docker. The prefix should contain `bin/tshark` and `share/wireshark`.
 
 ### Install the verified decoder if needed
 
