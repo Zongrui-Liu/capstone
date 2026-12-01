@@ -197,17 +197,26 @@ docker exec -u root \
 
 ### Ring-scaling capture
 
-Run from the VM terminal. This example starts with six robots per leaf and
-measures batches of 4, 8, 12, 16, 20, and 24 moving robots. The runner checks
-the decoder before it starts the test.
+Run from the VM terminal. The runner checks the decoder before it starts the
+test.
 
 ```bash
 CAPSTONE_TSHARK_DIR="$decoder" \
 CAPSTONE_ROBOTS_PER_LEAF=6 \
-CAPSTONE_GC_STALE_SECONDS=90 \
+CAPSTONE_GC_STALE_SECONDS=900 \
 CAPSTONE_BATCH_INTERVAL_SECONDS=10 \
 "$FRR_DIR/capstone_results/scaling_tools/run_ring_scaling.sh"
 ```
+
+| Setting | What it controls | Default if omitted |
+| --- | --- | --- |
+| `CAPSTONE_ROBOTS_PER_LEAF` | Number of robots initially attached to each of the four robot leaves. The test increases the number moved per leaf from one up to this value. With `6`, there are 24 robots in the fabric and six batches moving 4, 8, 12, 16, 20, and 24 robots. | `20` robots per leaf |
+| `CAPSTONE_GC_STALE_SECONDS` | Sets Linux IPv4 `gc_stale_time` on each robot leaf's access bridge for the run. Linux uses this value as an idle-age threshold during periodic ARP neighbor cleanup. The example uses `900` seconds (15 minutes). | `1200` seconds (20 minutes) |
+| `CAPSTONE_BATCH_INTERVAL_SECONDS` | Time from the start of one batch to the start of the next. With `10`, batch starts are 10 seconds apart, and the final observation window lasts 10 seconds from the last batch's start. | `40` seconds |
+
+Each interval needs to cover the host moves, ARP traffic, and duplicate-MAC
+check. The test reports an error if those steps take the full interval or
+longer.
 
 ### Live topology view
 
