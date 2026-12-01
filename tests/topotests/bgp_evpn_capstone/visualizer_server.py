@@ -11,6 +11,7 @@ browser clients in real time.
 from flask import Flask, render_template, request
 from flask_socketio import SocketIO, emit
 import logging
+from threading import Lock
 
 # suppress standard Werkzeug request logs to focus on mobility/debug messages
 log = logging.getLogger('werkzeug')
@@ -28,12 +29,18 @@ socketio = SocketIO(app, cors_allowed_origins="*")
 
 # Topology events kept so browsers that connect late (or refresh) see the graph.
 event_history = []
+latest_host_locations = None
+event_lock = Lock()
 
 
 @socketio.on('connect')
 def replay_history():
-    for event in event_history:
-        emit('network_event', event)
+    with event_lock:
+        emit('network_event', {'action': 'RESET'})
+        for event in event_history:
+            emit('network_event', event)
+        if latest_host_locations is not None:
+            emit('network_event', latest_host_locations)
 
 # HTTP GET / serves the visualizer page.
 @app.route('/')
@@ -57,19 +64,22 @@ def health():
 @app.route('/event', methods=['POST'])
 def receive_event():
     """Receive JSON from Topotest and broadcast it to all browser clients."""
+    global latest_host_locations
 
     # parse request JSON body into a Python dict/list (or None if missing).
     data = request.json
 
-    if isinstance(data, dict):
-        if data.get('action') == 'RESET':
-            event_history.clear()
-        elif data.get('action') not in ('PACKET_FLOW', 'ROUTE_SAMPLE', 'ROUTE_SAMPLE_RESET'):
-            event_history.append(data)
-
-    # emit one Socket.IO event named `network_event` to every connected client.
-    # the frontend listens for this event and updates topology/animations.
-    socketio.emit('network_event', data)
+    with event_lock:
+        if isinstance(data, dict):
+            action = data.get('action')
+            if action == 'RESET':
+                event_history.clear()
+                latest_host_locations = None
+            elif action == 'HOST_LOCATIONS':
+                latest_host_locations = data
+            elif action not in ('PACKET_FLOW', 'ROUTE_SAMPLE', 'ROUTE_SAMPLE_RESET'):
+                event_history.append(data)
+        socketio.emit('network_event', data)
 
     # return a simple JSON success response and HTTP 200 status code.
     return {"status": "success"}, 200

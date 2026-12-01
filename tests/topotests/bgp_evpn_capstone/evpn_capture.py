@@ -511,8 +511,9 @@ def decode_captures(pcap_paths, output_dir, manifest_path=None):
 
     Args:
         pcap_paths (list[str]): Existing PCAP/PCAPNG files, e.g. both spines.
-        output_dir (str or Path): Folder for CSV, summary, and per-file PDML/logs.
+        output_dir (str or Path): Folder for CSV, summary, and per-file logs.
             Re-analysis overwrites decoded outputs, but never raw captures.
+            Intermediate PDML files are removed after the reports are written.
         manifest_path (str or None): capture_manifest.json from capture_start.
             Optional for ordinary captures; without it, direction is unknown.
     Returns:
@@ -544,6 +545,7 @@ def decode_captures(pcap_paths, output_dir, manifest_path=None):
         "counting_note": "Per-NLRI transmissions on captured links; includes propagated copies. Not robot moves.",
         "retransmission_policy": "Exclude frames marked as retransmissions by TShark TCP analysis.",
     }
+    pdml_paths = []
     with open(summary["events_csv"], "w", newline="", encoding="utf-8") as csv_stream:
         writer = csv.DictWriter(csv_stream, fieldnames=CSV_FIELDS)
         writer.writeheader()
@@ -558,6 +560,7 @@ def decode_captures(pcap_paths, output_dir, manifest_path=None):
                     info["vtep_leaves"] = manifest.get("experiment", {}).get("vtep_leaves", {})
             summary["pcap_files"].append(str(path))
             pdml_path = directory / ("decoded_{}.pdml".format(index))
+            pdml_paths.append(pdml_path)
             error_path = directory / ("tshark_{}.log".format(index))
             command = [
                 "tshark", "-n", "-2", "-r", str(path),
@@ -593,8 +596,10 @@ def decode_captures(pcap_paths, output_dir, manifest_path=None):
     summary["links_csv"] = str(directory / "type2_links.csv")
     summary["by_link"] = write_link_summary(summary["events_csv"], manifest_path, summary["links_csv"])
     _write_json(summary["summary_path"], summary)
-    # Make new CSV, PDML, JSON, log, and HTML files editable by every VM user.
+    # Make the completed reports and TShark logs editable by every VM user.
     share_result_permissions(directory)
+    for pdml_path in pdml_paths:
+        pdml_path.unlink()
     return summary
 
 

@@ -21,11 +21,35 @@ sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=garp pytest -s bgp_evpn_capstone/test_e
 sudo -E env MOBILITY_ANNOUNCEMENT_METHOD=two_gateway_arps pytest -s bgp_evpn_capstone/test_evpn_capstone.py
 ```
 
-`live_ring` is the default on `capstone_demo`.
+`live_ring` is the default.
 
 ## Ring batch scaling
 
-Run this test from `/home/frr/frr/tests/topotests` in the existing container.
+From the VM checkout, use the shared launcher to run the configurable scaling
+test in the existing `frr-dev` container:
+
+```bash
+CAPSTONE_ROBOTS_PER_LEAF=2 \
+CAPSTONE_GC_STALE_SECONDS=90 \
+CAPSTONE_BATCH_INTERVAL_SECONDS=4 \
+./capstone_results/scaling_tools/run_ring_scaling.sh
+```
+
+The launcher defaults to 20 robots per leaf, a 1,200-second `gc_stale_time`,
+and 40 seconds between batch starts. It adds a gateway ARP after the automatic
+GARP and records duplicate MAC flags and queue samples. Each of the four robot
+leaves moves the same number of robots per batch.
+
+Install a TShark build with extended BGP UPDATE decoding in the mounted checkout
+under `capstone_results/scaling_tools/tshark-5.0.0rc2/`, or set
+`CAPSTONE_TSHARK_DIR` on the launcher command. The override takes an installation
+prefix visible inside the container, with `bin/tshark` and `share/wireshark`.
+For example, use `CAPSTONE_TSHARK_DIR=/usr` for a compatible system installation
+inside the container. The launcher checks the effective `bgp.ext_msg` preference
+before starting pytest. Git tracks the scripts and excludes the compiled TShark
+installation and generated results.
+
+For the built-in ten-robot-per-leaf test, run from `/home/frr/frr/tests/topotests` inside the container.
 
 ```bash
 sudo -E env ENABLE_LIVE_ROUTE_GRAPH=false pytest -s bgp_evpn_capstone/test_evpn_ring_scaling.py
@@ -54,11 +78,29 @@ capture timeline.
 
 With the repository bind mount, `/home/frr/frr/capstone_results/` in Docker
 appears under `capstone_results/` in the Ubuntu VM's FRR checkout. Open or copy
-the report from the VM directly. The HTML can be viewed by itself.
+the report from the VM directly. The launcher defaults to external CSV mode.
+Keep `type2_events.csv` beside the HTML and use the report's file picker if
+you open it directly from disk. Set `CAPSTONE_TYPE2_EXTERNAL_CSV=0` to embed
+the events in the HTML.
+
 Run the full main suite before interpreting an experiment; its original checks
 establish initial sessions, host adjacencies and routes. Each full run collects
 nine tests. `--pause-at-end` pauses before teardown for manual inspection.
 
+## Live host locations
+
+Start the visualizer from the VM terminal before running pytest.
+
+```bash
+docker exec -it -w /home/frr/frr/tests/topotests/bgp_evpn_capstone \
+  frr-dev python3 -B visualizer_server.py
+```
+
+The test samples the robot leaves' local EVPN MAC tables approximately once
+a second. The visualizer updates each robot's attachment from the learning
+leaf and access port. When sampling stops, the page shows the last known
+attachments.
+Set `ENABLE_LIVE_HOST_LOCATIONS=false` to disable location sampling.
 ## Live four-leaf rotation (`live_ring`)
 
 This mode adapts the `live` movement in `dev/yifansun` to the existing offline
@@ -215,8 +257,12 @@ Results use the existing checkout bind mount:
     type2_timeline.html
     type2_events.csv, type2_summary.json, type2_links.csv
     arp_arrivals.csv, vxlan_packets.csv
-    *.pdml, *_tshark.log
+    *_tshark.log, tshark_*.log
 ```
+
+Each decoder removes its intermediate `*.pdml` files after it writes its
+reports. If decoding or report generation fails, those files stay available
+for troubleshooting. The original captures can be decoded again.
 
 Roy's VM path is `/home/roy/frr/capstone_results/`. A teammate mounting
 `~/src/frr` gets `~/src/frr/capstone_results/`. Missing result roots are created;

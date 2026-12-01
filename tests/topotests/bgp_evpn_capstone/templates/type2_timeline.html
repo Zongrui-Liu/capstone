@@ -93,6 +93,12 @@ footer { margin-top:15px; color:var(--muted); font-size:12px; }
     <div class="table-wrap ring-schedule" id="ring-schedule"></div>
   </details>
 </section>
+<section class="panel" id="csv-source" hidden>
+  <label for="event-file">Open event CSV</label>
+  <input id="event-file" type="file" accept=".csv,text/csv" aria-describedby="csv-status">
+  <p class="muted" id="csv-status" role="status"></p>
+</section>
+<div id="event-results" hidden>
 <div class="filters" aria-label="Timeline filters">
   <label>Robot MAC<select id="mac"><option value="">All MACs</option></select></label>
   <label>Route form<select id="form"><option value="">MAC-only + MAC/IP</option><option value="mac">MAC-only</option><option value="ip">MAC/IP</option></select></label>
@@ -131,12 +137,13 @@ footer { margin-top:15px; color:var(--muted); font-size:12px; }
   <p>Filters and the time window apply before counting. Counts start at zero for the selected window. Experiment markers use the manifest's host-clock times. Packet observation time does not establish forwarding-table installation time, per-robot outage, or internal router processing time. Clock accuracy, capture loss, and TCP reassembly affect interpretation; digit precision is not an accuracy guarantee.</p>
 </details>
 <footer id="footer"></footer>
+</div>
 </main>
 <script id="type2-report-data" type="application/json">__TYPE2_REPORT_DATA__</script>
 <script>
 "use strict";
 const report = JSON.parse(document.getElementById("type2-report-data").textContent);
-const events = report.events;
+let events = report.events || [];
 function isHostArrival(marker) { return marker.kind === "arp_arrival"; }
 const names = Object.keys(report.by_capture_point).sort();
 const filterIds = ["mac", "form", "point", "link", "direction", "rd", "unit", "from", "to"];
@@ -148,11 +155,13 @@ let bounds = {start:0, end:Math.max(Number(report.duration_seconds), 0.001)};
 
 // Populate a filter from unique decoded field values, using text rather than HTML.
 function fillOptions(id, field) {
+    const select = document.getElementById(id);
+    select.length = 1;
     const values = new Set();
     for (const row of events) { if (row[field]) { values.add(row[field]); } }
     for (const value of Array.from(values).sort()) {
         const option = document.createElement("option"); option.value = value; option.textContent = value;
-        document.getElementById(id).appendChild(option);
+        select.appendChild(option);
     }
 }
 
@@ -267,8 +276,8 @@ function initRingSummary() {
         legend.append(swatch, series.name);
         document.getElementById("ring-legend").appendChild(legend);
     }
-    const identities = new Map();
-    for (const move of report.experiment.moves) {
+    const identities = new Map(Object.entries(report.ring_identities || {}));
+    for (const move of report.experiment.moves || []) {
         for (const state of move.after_hosts) { identities.set(state.mac, state.ip.split("/")[0]); }
     }
     const rows = [];
@@ -515,7 +524,131 @@ function exportRows() {
     const link = document.createElement("a"); link.href = url; link.download = "type2_events_filtered.csv"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-fillOptions("mac", "mac"); fillOptions("point", "capture_point"); fillOptions("rd", "rd");
+// Read the original CSV, including quoted commas, quotes, and newlines.
+function parseEventCsv(text) {
+    const records = [];
+    let row = [];
+    let field = "";
+    let quoted = false;
+    for (let index = 0; index <= text.length; index++) {
+        const char = index === text.length ? "\n" : text[index];
+        if (char === '"') {
+            if (quoted && text[index + 1] === '"') { field += '"'; index++; }
+            else { quoted = !quoted; }
+        } else if (quoted) {
+            field += char;
+        } else if (char === ",") {
+            row.push(field); field = "";
+        } else if (char === "\n" || (char === "\r" && text[index + 1] !== "\n")) {
+            if (row.length || field) { row.push(field); records.push(row); }
+            row = []; field = "";
+        } else if (char !== "\r") {
+            field += char;
+        }
+    }
+    const columns = records.shift();
+    const required = ["timestamp_epoch", "capture_point", "frame_number", "bgp_message_index", "event", "mac", "ip"];
+    if (quoted || !columns || new Set(columns).size !== columns.length || required.some(name => !columns.includes(name))) {
+        throw new Error("The file is missing required Type-2 CSV columns or has invalid quoting.");
+    }
+    return records.map(values => {
+        if (values.length !== columns.length) { throw new Error("A CSV row has an unexpected number of fields."); }
+        return Object.fromEntries(columns.map((name, index) => [name, values[index]]));
+    });
+}
+
+const nanosecondsPerSecond = 1000000000n;
+
+// Keep the wire timestamp precise when rebasing and ordering CSV records.
+function captureEpoch(value) {
+    const parts = /^([+-]?)(\d+)(?:\.(\d{1,9}))?$/.exec(value);
+    if (!parts) { throw new Error("The CSV contains an invalid capture timestamp."); }
+    const fraction = parts[3] || "";
+    const nanos = BigInt(parts[2] + fraction.padEnd(9, "0"));
+    return {nanos: parts[1] === "-" ? -nanos : nanos, precision: fraction.length};
+}
+
+function fractionalDigits(nanos, precision) {
+    return precision ? "." + String(nanos).padStart(9, "0").slice(0, precision) : "";
+}
+
+function formatOffset(nanos, precision) {
+    const magnitude = nanos < 0n ? -nanos : nanos;
+    return (nanos < 0n ? "-" : "") + String(magnitude / nanosecondsPerSecond) +
+        fractionalDigits(magnitude % nanosecondsPerSecond, precision);
+}
+
+function formatCaptureUtc(epoch) {
+    const fraction = (epoch.nanos % nanosecondsPerSecond + nanosecondsPerSecond) % nanosecondsPerSecond;
+    const seconds = (epoch.nanos - fraction) / nanosecondsPerSecond;
+    return new Date(Number(seconds) * 1000).toISOString().slice(0, 19) + fractionalDigits(fraction, epoch.precision) + "Z";
+}
+
+function prepareCsvEvents(rows) {
+    if (!rows.length) { return []; }
+    const origin = captureEpoch(report.origin_epoch);
+    const ordered = rows.map(row => ({row, epoch: captureEpoch(row.timestamp_epoch)}));
+    ordered.sort((a, b) => a.epoch.nanos < b.epoch.nanos ? -1 : a.epoch.nanos > b.epoch.nanos ? 1 : 0);
+    return ordered.map(({row, epoch}, index) => {
+        if (row.event !== "advertisement" && row.event !== "withdrawal") { throw new Error("The CSV contains an unknown Type-2 event."); }
+        if (!row.link) { row.link = (row.leaf || (row.interface || "").replace(/^eth-/, "")) + "--" + row.capture_point; }
+        row.relative_seconds = formatOffset(epoch.nanos - origin.nanos, Math.max(epoch.precision, origin.precision));
+        row.capture_time_utc = formatCaptureUtc(epoch);
+        row.record_index = index;
+        return row;
+    });
+}
+
+function showEventResults(rows) {
+    events = rows;
+    fillOptions("mac", "mac"); fillOptions("point", "capture_point"); fillOptions("rd", "rd");
+    document.getElementById("footer").textContent = "Source: " + report.events_csv + " · " + events.length.toLocaleString() + " decoded NLRI records";
+    document.getElementById("event-results").hidden = false;
+    resetFilters();
+}
+
+function connectEventCsv(source) {
+    const section = document.getElementById("csv-source");
+    const input = document.getElementById("event-file");
+    const status = document.getElementById("csv-status");
+    const prompt = "Choose " + report.events_csv + " from this capture folder to view and filter packet-level events.";
+    let request = 0;
+    section.hidden = false;
+    status.textContent = prompt;
+
+    async function load(readBytes) {
+        const revision = ++request;
+        status.textContent = "Loading " + report.events_csv + "…";
+        try {
+            const bytes = await readBytes();
+            if (globalThis.crypto?.subtle) {
+                const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+                const hex = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
+                if (hex !== source.sha256) { throw new Error("This CSV belongs to a different report or has changed."); }
+            }
+            const rows = parseEventCsv(new TextDecoder("utf-8", {fatal:true}).decode(bytes));
+            if (rows.length !== source.records) { throw new Error("The CSV record count differs from this report."); }
+            if (revision !== request) { return; }
+            showEventResults(prepareCsvEvents(rows));
+            status.textContent = rows.length.toLocaleString() + " records loaded from " + report.events_csv + ".";
+        } catch (error) {
+            if (revision === request) { status.textContent = error.message + " " + prompt; }
+        }
+    }
+
+    input.addEventListener("change", () => {
+        const file = input.files[0];
+        if (file) { load(() => file.arrayBuffer()); }
+    });
+    if (location.protocol === "http:" || location.protocol === "https:") {
+        load(async () => {
+            const response = await fetch(source.url, {mode:"same-origin"});
+            if (!response.ok) { throw new Error("The decoded CSV could not be loaded from this folder."); }
+            return response.arrayBuffer();
+        });
+    }
+}
+
 for (const name of Object.keys(report.by_link || {}).sort()) { const option = document.createElement("option"); option.value = name; option.textContent = name; document.getElementById("link").appendChild(option); }
 for (const id of filterIds) { document.getElementById(id).addEventListener("change", render); }
 document.getElementById("reset").addEventListener("click", resetFilters);
@@ -527,9 +660,9 @@ document.getElementById("order").addEventListener("click", () => { descending = 
 document.getElementById("export").addEventListener("click", exportRows);
 document.getElementById("origin").textContent = report.origin_utc ? "Time origin: " + report.origin_utc : "No Type-2 records were decoded";
 document.getElementById("method").textContent = (report.experiment || {}).method || "";
-document.getElementById("footer").textContent = "Source: " + report.events_csv + " · " + events.length.toLocaleString() + " decoded NLRI records · standalone report; no live server or external assets required";
 initRingSummary();
-resetFilters();
+if (report.event_csv_source) { connectEventCsv(report.event_csv_source); }
+else { showEventResults(events); }
 </script>
 </body>
 </html>

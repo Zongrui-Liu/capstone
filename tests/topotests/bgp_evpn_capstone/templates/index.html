@@ -46,6 +46,7 @@
 
         .toggle-row { display: flex; align-items: center; gap: 8px; }
         .toggle-row input { accent-color: #4da6ff; }
+        #location-status { margin: 10px 0 0; font-size: 13px; color: #d4e4f4; }
     </style>
 </head>
 <body>
@@ -56,6 +57,7 @@
 
         <!-- quick visual key for graph node categories. -->
         <p>🔴 Spine <br>🔵 VTEP <br>🟢 Host <br>🟡 VM (Mobile)</p>
+        <p id="location-status" role="status">Waiting for topology</p>
 
         <div id="packet-controls">
             <strong>Packet Overlay</strong>
@@ -76,6 +78,7 @@
         var packetLayer = document.getElementById('packet-layer');
         var toggleReach = document.getElementById('toggle-reach');
         var toggleUnreach = document.getElementById('toggle-unreach');
+        var locationStatus = document.getElementById('location-status');
 
         var data = { nodes: nodes, edges: edges };
 
@@ -99,6 +102,9 @@
         var vmAnimations = new Map();
         var nodeTypeById = new Map();
         var hostVmSlots = new Map();
+        var hostAttachments = new Map();
+        var attachmentLayoutFrame = null;
+        var fitAttachments = false;
         var typeToNodeIds = {
             spine: [],
             vtep: [],
@@ -188,6 +194,110 @@
                 relayoutTypeRow('vtep');
                 relayoutTypeRow('host');
             }
+        }
+
+        function scheduleAttachmentLayout(fit) {
+            fitAttachments = fitAttachments || fit;
+            if (attachmentLayoutFrame !== null) return;
+            attachmentLayoutFrame = requestAnimationFrame(function() {
+                attachmentLayoutFrame = null;
+                var byLeaf = new Map();
+                hostAttachments.forEach(function(attachment, host) {
+                    if (!attachment.leaf) return;
+                    if (!byLeaf.has(attachment.leaf)) byLeaf.set(attachment.leaf, []);
+                    byLeaf.get(attachment.leaf).push(host);
+                });
+                var positions = [];
+                byLeaf.forEach(function(hosts, leaf) {
+                    var parent = nodes.get(leaf);
+                    hosts.sort(function(a, b) { return a.localeCompare(b, undefined, { numeric: true }); });
+                    hosts.forEach(function(host, index) {
+                        var columns = 4;
+                        var first = Math.floor(index / columns) * columns;
+                        var rowSize = Math.min(columns, hosts.length - first);
+                        var column = index - first - (rowSize - 1) / 2;
+                        positions.push({
+                            id: host, x: parent.x + column * 49,
+                            y: LEVEL_Y.host + Math.floor(index / columns) * 59
+                        });
+                    });
+                });
+                if (positions.length) nodes.update(positions);
+                if (fitAttachments && positions.length) network.fit({ animation: false });
+                fitAttachments = false;
+            });
+        }
+
+        function updateHostAttachment(id, leaf, port, state) {
+            var attachment = hostAttachments.get(id);
+            if (!attachment || !nodes.get(leaf)) return false;
+            if (attachment.leaf === leaf && attachment.port === port &&
+                attachment.state === state) return false;
+            var moved = attachment.leaf !== leaf;
+            if (moved && attachment.leaf) edges.remove(attachment.leaf + '-' + id);
+            attachment.leaf = leaf;
+            attachment.port = port;
+            attachment.state = state;
+
+            var descriptions = {
+                configured: 'Configured attachment',
+                local: 'Locally learned',
+                last_seen: 'Last seen here',
+                ambiguous: 'Multiple leaves report this MAC as local',
+                duplicate: 'FRR duplicate-MAC flag'
+            };
+            var uncertain = state === 'duplicate' || state === 'ambiguous';
+            var color = uncertain ? '#ffb45c' : state === 'last_seen' ? '#9aa5b0' : '#4dff4d';
+            var tooltip = document.createElement('div');
+            tooltip.style.whiteSpace = 'pre-line';
+            tooltip.textContent = [id, attachment.ip, attachment.mac, descriptions[state],
+                leaf + (port ? ' / ' + port : '')].join('\n');
+            nodes.update({ id: id, color: { background: color, border: '#ffffff' }, title: tooltip });
+            edges.update({
+                id: leaf + '-' + id, from: leaf, to: id,
+                dashes: uncertain || state === 'last_seen',
+                color: { color: uncertain ? '#ffb45c' : '#888888' }
+            });
+            return moved;
+        }
+
+        function applyHostLocations(message) {
+            var moved = false;
+            var learned = 0;
+            var uncertain = 0;
+            Object.entries(message.locations).forEach(function([id, location]) {
+                var state = location.state;
+                if ((!message.active || !message.available) && state === 'local') state = 'last_seen';
+                if (state === 'local') learned += 1;
+                if (state === 'ambiguous' || state === 'duplicate') uncertain += 1;
+                if (updateHostAttachment(id, location.leaf, location.interface, state)) moved = true;
+            });
+            if (moved) scheduleAttachmentLayout(false);
+            if (!message.active) {
+                locationStatus.textContent = 'Sampling stopped · last known attachments';
+            } else if (!message.available) {
+                locationStatus.textContent = 'MAC tables unavailable · last known attachments';
+            } else {
+                locationStatus.textContent = 'Locally learned ' + learned + '/' +
+                    Object.keys(message.locations).length +
+                    (uncertain ? ' · ' + uncertain + ' flagged' : '') + ' · ' +
+                    new Date(message.sampled_at * 1000).toLocaleTimeString();
+            }
+        }
+
+        function resetTopology() {
+            if (attachmentLayoutFrame !== null) cancelAnimationFrame(attachmentLayoutFrame);
+            attachmentLayoutFrame = null;
+            fitAttachments = false;
+            vmAnimations.forEach(function(frame) { cancelAnimationFrame(frame); });
+            activePacketDots.forEach(function(dot) { dot.remove(); });
+            activePacketDots = [];
+            [hostAttachments, vmAnimations, vmCurrentHost, hostToVms,
+                hostVmSlots, nodeTypeById].forEach(function(map) { map.clear(); });
+            Object.values(typeToNodeIds).forEach(function(ids) { ids.length = 0; });
+            edges.clear();
+            nodes.clear();
+            locationStatus.textContent = 'Waiting for topology';
         }
 
         function animateNodeTo(id, targetX, targetY, options) {
@@ -493,12 +603,24 @@
         };
         var network = new vis.Network(container, data, options);
 
-        var socket = io.connect('http://' + document.domain + ':' + location.port);
+        var socket = io();
+
+        socket.on('disconnect', function() {
+            locationStatus.textContent = 'Connection lost · last known attachments';
+        });
 
         socket.on('network_event', function(msg) {
-            if (msg.action === 'ADD_NODE') {
+            if (!msg) return;
+            if (msg.action === 'RESET') {
+                resetTopology();
+            }
+            else if (msg.action === 'HOST_LOCATIONS') {
+                applyHostLocations(msg);
+            }
+            else if (msg.action === 'ADD_NODE') {
                 if (!nodes.get(msg.id)) {
                     let color, size, x, y;
+                    var trackedHost = msg.type === 'host' && msg.mac;
                     
                     // Assign deterministic coordinates by topology role.
                     if (msg.type === 'spine') { 
@@ -513,7 +635,7 @@
                         y = LEVEL_Y.vtep;
                     } else if (msg.type === 'host') { 
                         color = '#4dff4d';
-                        size = 25;
+                        size = trackedHost ? 13 : 25;
                         x = 0;
                         y = LEVEL_Y.host;
                     } else { 
@@ -535,12 +657,20 @@
                         physics: false
                     });
                     nodeTypeById.set(msg.id, msg.type);
-                    if (msg.type === 'spine' || msg.type === 'vtep' || msg.type === 'host') {
+                    if (trackedHost) {
+                        hostAttachments.set(msg.id, { ip: msg.ip, mac: msg.mac });
+                    } else if (msg.type === 'spine' || msg.type === 'vtep' || msg.type === 'host') {
                         registerStaticNode(msg.id, msg.type);
                     }
                 }
             } 
             else if (msg.action === 'ADD_LINK') {
+                if (hostAttachments.has(msg.target) && nodeTypeById.get(msg.source) === 'vtep') {
+                    updateHostAttachment(msg.target, msg.source, null, 'configured');
+                    scheduleAttachmentLayout(true);
+                    locationStatus.textContent = 'Configured attachments';
+                    return;
+                }
                 let edgeId = msg.source + '-' + msg.target;
                 if (!edges.get(edgeId)) {
                     let color = isVmLikeNode(msg.source) ? '#ffff4d' : '#888888';

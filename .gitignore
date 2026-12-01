@@ -122,5 +122,9 @@ pceplib/test/*.log
 pceplib/test/*.trs
 /tests/topotests/lib/mgmt_pb2.py
 
-# Local EVPN captures and generated reports
-/capstone_results/
+# Keep generated EVPN results local and share the scaling scripts.
+/capstone_results/*
+!/capstone_results/scaling_tools/
+
+# Local TShark installations for offline decoding.
+/capstone_results/scaling_tools/tshark-*/

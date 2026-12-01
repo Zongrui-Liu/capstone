@@ -36,6 +36,7 @@ Use --pause-at-end to inspect the topology before teardown.
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -133,6 +134,10 @@ VISUALIZER_URL = os.environ.get("VISUALIZER_URL", "http://127.0.0.1:5000")
 ENABLE_LIVE_ROUTE_GRAPH = (
     os.environ.get("ENABLE_LIVE_ROUTE_GRAPH", "true").lower() == "true"
 )
+ENABLE_LIVE_HOST_LOCATIONS = (
+    os.environ.get("ENABLE_LIVE_HOST_LOCATIONS", "true").lower() == "true"
+)
+HOST_LOCATION_SAMPLE_INTERVAL = 1.0
 MOBILITY_ANNOUNCEMENT_METHOD = os.environ.get("MOBILITY_ANNOUNCEMENT_METHOD", "live_ring")
 ROUTE_SAMPLE_INTERVAL = max(
     0.5, float(os.environ.get("ROUTE_SAMPLE_INTERVAL_SECONDS", "1.0"))
@@ -155,17 +160,19 @@ def _viz_post(event):
 
 
 def _viz_publish_topology(leaves=LEAVES):
-    "Send the fabric nodes and links to the visualizer, if it is running."
+    "Send the fabric nodes and links and return whether the visualizer was reachable."
     if not _viz_post({"action": "RESET"}):
         logger.info("Visualizer not reachable at %s, skipping", VISUALIZER_URL)
-        return
+        return False
 
     for spine in SPINES:
         _viz_post({"action": "ADD_NODE", "id": spine, "type": "spine"})
     for leaf, spec in leaves.items():
         _viz_post({"action": "ADD_NODE", "id": leaf, "type": "vtep"})
-        for host in spec["hosts"]:
-            _viz_post({"action": "ADD_NODE", "id": host, "type": "host"})
+        for host, (ip, mac) in spec["hosts"].items():
+            _viz_post(
+                {"action": "ADD_NODE", "id": host, "type": "host", "ip": ip, "mac": mac}
+            )
 
     for spine in SPINES:
         for leaf in leaves:
@@ -173,6 +180,84 @@ def _viz_publish_topology(leaves=LEAVES):
     for leaf, spec in leaves.items():
         for host in spec["hosts"]:
             _viz_post({"action": "ADD_LINK", "source": leaf, "target": host})
+    return True
+
+
+def _read_local_host_locations(tgen, leaves, robots_by_vni, previous):
+    """Read each robot VNI's MAC table and resolve robot IDs to access ports.
+
+    tgen provides the running routers, leaves describes the test topology,
+    robots_by_vni maps configured MAC addresses to their stable robot IDs, and
+    previous holds the configured or last observed location for each robot.
+    Return the updated snapshot. A robot with multiple local claims keeps its
+    last position with an ambiguous status.
+    """
+    local = {}
+    duplicate = set()
+    for leaf, spec in leaves.items():
+        vni = spec["l2vni"]
+        robots = robots_by_vni.get(vni)
+        if not robots:
+            continue
+        router = tgen.gears[leaf]
+        command = "show evpn mac vni {} json".format(vni)
+        table = json.loads(
+            router.cmd_raises(["timeout", "1s", "vtysh", "-d", "zebra", "-c", command])
+        )
+        if not isinstance(table, dict):
+            raise ValueError("Unexpected EVPN MAC table on {}".format(leaf))
+        access_ports = {"eth-" + host for host in spec["hosts"]}
+        for mac, entry in table.get("macs", {}).items():
+            robot = robots.get(mac.lower())
+            if robot is None:
+                continue
+            if entry.get("isDuplicate"):
+                duplicate.add(robot)
+            interface = entry.get("intf")
+            if entry.get("type") == "local" and interface in access_ports:
+                local.setdefault(robot, []).append((leaf, interface))
+
+    locations = {}
+    for robot, last in previous.items():
+        location = dict(last)
+        claims = local.get(robot, [])
+        if len(claims) == 1:
+            location["leaf"], location["interface"] = claims[0]
+            location["state"] = "duplicate" if robot in duplicate else "local"
+        elif claims:
+            location["state"] = "ambiguous"
+        elif robot in duplicate:
+            location["state"] = "duplicate"
+        else:
+            location["state"] = "last_seen" if location["interface"] else "configured"
+        locations[robot] = location
+    return locations
+
+
+def _host_location_sampler(tgen, leaves):
+    """Publish robot location snapshots while the pytest fabric is running."""
+    robots_by_vni = {}
+    locations = {}
+    for leaf, spec in leaves.items():
+        for host, (_, mac) in spec["hosts"].items():
+            if host == "controller":
+                continue
+            robots_by_vni.setdefault(spec["l2vni"], {})[mac.lower()] = host
+            locations[host] = {
+                "leaf": leaf, "interface": None, "state": "configured"
+            }
+
+    while not _sampler_stop.wait(HOST_LOCATION_SAMPLE_INTERVAL):
+        available = True
+        try:
+            locations = _read_local_host_locations(tgen, leaves, robots_by_vni, locations)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            available = False
+        _viz_post({
+            "action": "HOST_LOCATIONS", "active": True, "available": available,
+            "sampled_at": time.time(), "locations": locations,
+        })
+    _viz_post({"action": "HOST_LOCATIONS", "active": False, "locations": locations})
 
 
 def _leaf_route_counts(router):
@@ -333,10 +418,16 @@ def setup_fabric(mod, early_arp_accept, leaves=LEAVES):
 
     tgen.start_router()
 
-    _viz_publish_topology(leaves)
+    topology_published = _viz_publish_topology(leaves)
+    _sampler_stop.clear()
+
+    if topology_published and ENABLE_LIVE_HOST_LOCATIONS:
+        mod.host_location_sampler = threading.Thread(
+            target=_host_location_sampler, args=(tgen, leaves), daemon=True
+        )
+        mod.host_location_sampler.start()
 
     if ENABLE_LIVE_ROUTE_GRAPH:
-        _sampler_stop.clear()
         mod.route_sampler = threading.Thread(
             target=_route_sampler, args=(tgen,), daemon=True
         )
@@ -349,9 +440,10 @@ def teardown_module(mod):
         logger.info('sleep 5 sec to allow the graph to collect post-test samples.')
         time.sleep(5)
     _sampler_stop.set()
-    sampler = getattr(mod, "route_sampler", None)
-    if sampler:
-        sampler.join(timeout=10)
+    for name in ("host_location_sampler", "route_sampler"):
+        sampler = getattr(mod, name, None)
+        if sampler:
+            sampler.join(timeout=10)
     tgen = get_topogen()
     tgen.stop_topology()
 

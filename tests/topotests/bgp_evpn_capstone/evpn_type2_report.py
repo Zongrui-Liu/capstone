@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: ISC
-"""Build a standalone Type-2 timeline from the offline decoder's event CSV.
+"""Build an interactive Type-2 timeline from the offline decoder's event CSV.
 
 Run: python3 evpn_type2_report.py analysis/type2_events.csv
 No server, browser library, or running topology is required.
@@ -9,9 +9,12 @@ No server, browser library, or running topology is required.
 import argparse
 import csv
 import datetime
+import hashlib
 import json
+import os
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
+from urllib.parse import quote
 
 if __package__:
     from .evpn_result_storage import share_result_permissions
@@ -241,14 +244,38 @@ def write_link_summary(events_csv, manifest_path, output_path):
     return links
 
 
-def write_type2_report(events_csv, output_path=None, manifest_path=None):
-    """Write an offline interactive HTML timeline beside the decoded CSV.
+def _use_external_csv(data, events_csv, output_path):
+    """Keep the timeline metadata and refer to the existing event CSV."""
+    digest = hashlib.sha256()
+    with events_csv.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    relative = Path(os.path.relpath(events_csv, output_path.parent)).as_posix()
+    data["event_csv_source"] = {
+        "url": quote(relative, safe="/"),
+        "sha256": digest.hexdigest(),
+        "records": len(data.pop("events")),
+    }
+    experiment = data["experiment"]
+    data["ring_identities"] = {
+        state["mac"]: state["ip"].split("/")[0]
+        for move in experiment.get("moves", []) for state in move.get("after_hosts", [])
+    }
+    data["experiment"] = {
+        field: experiment[field] for field in ("method", "batch_interval_seconds") if field in experiment
+    }
+
+
+def write_type2_report(events_csv, output_path=None, manifest_path=None, *, external_csv=None):
+    """Write a timeline with embedded events or a reference to the decoded CSV.
 
     Args:
         events_csv (str or Path): Existing decoder CSV; see build_report_data.
         output_path (str or Path or None): Destination HTML file. Defaults to
             type2_timeline.html in the CSV's folder. An existing report is replaced.
         manifest_path (str or Path or None): Optional capture manifest with markers.
+        external_csv: Read events from the existing CSV in the browser. When
+            omitted, CAPSTONE_TYPE2_EXTERNAL_CSV=1 enables this mode.
 
     Returns:
         str: Absolute HTML path. Open it in a browser, including without a server.
@@ -264,9 +291,14 @@ def write_type2_report(events_csv, output_path=None, manifest_path=None):
     """
     # Read/sort the decoder's real timestamps and preserve every observed copy.
     data = build_report_data(events_csv, manifest_path)
+    events_csv = Path(events_csv).resolve()
     if output_path is None:
-        output_path = Path(events_csv).resolve().parent / "type2_timeline.html"
+        output_path = events_csv.parent / "type2_timeline.html"
     output_path = Path(output_path).resolve()
+    if external_csv is None:
+        external_csv = os.environ.get("CAPSTONE_TYPE2_EXTERNAL_CSV") == "1"
+    if external_csv:
+        _use_external_csv(data, events_csv, output_path)
     template = Path(__file__).parent / "templates" / "type2_timeline.html"
     source = template.read_text(encoding="utf-8")
     # Prevent a recorded field containing </script> from ending the data block.
@@ -285,8 +317,11 @@ def main():
     parser.add_argument("events_csv", help="Decoded Type-2 event CSV")
     parser.add_argument("--output", help="HTML destination; defaults beside the CSV")
     parser.add_argument("--manifest", help="Optional capture_manifest.json")
+    parser.add_argument("--external-csv", action="store_true", default=None,
+                        help="Read the existing event CSV instead of embedding every event")
     args = parser.parse_args()
-    print(write_type2_report(args.events_csv, args.output, args.manifest))
+    print(write_type2_report(args.events_csv, args.output, args.manifest,
+                             external_csv=args.external_csv))
 
 
 if __name__ == "__main__":

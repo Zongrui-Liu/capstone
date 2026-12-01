@@ -221,11 +221,13 @@ def decode_arp_arrivals(session):
     directory = Path(session["directory"]) / "analysis"
     directory.mkdir(exist_ok=True)
     rows = []
+    pdml_paths = []
     for info in session["captures"]:
         if info.get("point_role") not in ("arp_access", "host_access"):
             continue
         path = Path(info["pcap_path"])
         pdml = directory / (info["capture_point"] + ".pdml")
+        pdml_paths.append(pdml)
         errors = directory / (info["capture_point"] + "_tshark.log")
         command = ["tshark", "-n", "-2", "-r", str(path), "-Y", "arp.opcode == 1", "-T", "pdml"]
         with pdml.open("w", encoding="utf-8") as output:
@@ -278,6 +280,8 @@ def decode_arp_arrivals(session):
         writer.writeheader()
         writer.writerows(rows)
     capture._save_manifest(session)
+    for pdml_path in pdml_paths:
+        pdml_path.unlink()
     return rows
 
 
@@ -417,17 +421,20 @@ def decode_vxlan_packets(session):
     one VXLAN packet on one physical link; a packet crossing a spine appears
     on its incoming and outgoing links. ICMP ID/sequence, inner IPs and outer
     VTEPs allow teammates to trace requests and replies without treating these
-    link observations as separate pings. Writes PDML/log files using the
-    existing TShark runner, which handles root runs inside the container.
+    link observations as separate pings. Uses the existing TShark runner,
+    which handles root runs inside the container. Keeps the logs and removes
+    intermediate PDML once the CSV is written.
     """
     directory = Path(session["directory"]) / "analysis"
     directory.mkdir(exist_ok=True)
     rows = []
+    pdml_paths = []
     vtep_leaves = session["experiment"]["vtep_leaves"]
     for item in session["captures"]:
         if item.get("point_role") == "host_access":
             continue
         pdml = directory / (item["capture_point"] + "_vxlan.pdml")
+        pdml_paths.append(pdml)
         log = directory / (item["capture_point"] + "_vxlan_tshark.log")
         path = Path(item["pcap_path"])
         command = ["tshark", "-n", "-r", str(path), "-Y", "vxlan", "-T", "pdml"]
@@ -447,6 +454,8 @@ def decode_vxlan_packets(session):
         writer = csv.DictWriter(stream, fieldnames=VXLAN_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
+    for pdml_path in pdml_paths:
+        pdml_path.unlink()
     return {"events_csv": str(path), "packet_observations": len(rows)}
 
 
