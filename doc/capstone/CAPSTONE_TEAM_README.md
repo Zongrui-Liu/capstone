@@ -121,6 +121,16 @@ also point `decoder` at another compatible installation prefix inside Docker.
 The prefix should contain `bin/tshark` and `share/wireshark`. Keep the variable
 in the same shell for Section 5.
 
+If the only output is a warning about `/usr/share/wireshark/init.lua`, use a
+compatible decoder. The Ubuntu TShark 3.6.2 on Roy's VM prints this warning and
+has no `bgp.ext_msg` preference. Roy's VM already has the verified decoder.
+If your checkout has that same installation, skip the build below and set this
+variable.
+
+```bash
+decoder=/home/frr/frr/capstone_results/scaling_tools/tshark-5.0.0rc2
+```
+
 ### Install the verified decoder if needed
 
 Run the following once from the VM terminal if you need the verified version.
