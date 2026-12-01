@@ -1343,12 +1343,23 @@ static int ospf_vl_set_params(struct ospf_area *area,
 	struct ospf_interface *oi;
 	const struct router_link *rlnk;
 	bool found_p;
+	uint32_t cost;
 
 	voi = vl_data->vl_oi;
 
-	if (voi->output_cost != v->distance) {
+	/*
+	 * The virtual link cost is the transit area path cost (RFC 2328,
+	 * Section 15), which can exceed the 16-bit Router-LSA link metric.
+	 * Advertise the largest metric rather than letting the cost be
+	 * truncated: 65536 would become 0, which the backbone SPF cannot
+	 * handle, and 65537 would become 1.
+	 */
+	cost = v->distance;
+	if (cost > OSPF_OUTPUT_COST_INFINITE)
+		cost = OSPF_OUTPUT_COST_INFINITE;
 
-		voi->output_cost = v->distance;
+	if (voi->output_cost != cost) {
+		voi->output_cost = cost;
 		changed = 1;
 	}
 
@@ -1673,6 +1684,45 @@ static int ospf_ifp_create(struct interface *ifp)
 	return 0;
 }
 
+/*
+ * Without "ip ospf network" the type follows the interface flags. They may
+ * not be known yet when the interface is created: a tunnel added at run time
+ * is announced before it is point-to-point, so it would stay broadcast.
+ */
+static void ospf_if_default_type_update(struct interface *ifp)
+{
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+	struct route_node *rn;
+	uint8_t type;
+
+	if (!params || params->type_cfg)
+		return;
+
+	type = ospf_default_iftype(ifp);
+	if (type == params->type)
+		return;
+
+	if (IS_DEBUG_OSPF(zebra, ZEBRA_INTERFACE))
+		zlog_debug("Zebra: Interface[%s] default network type is now %s", ifp->name,
+			   type == OSPF_IFTYPE_POINTOPOINT ? "point-to-point"
+			   : type == OSPF_IFTYPE_LOOPBACK  ? "loopback"
+							   : "broadcast");
+
+	params->type = type;
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+
+		oi->type = type;
+		if (oi->state > ISM_Down) {
+			OSPF_ISM_EVENT_EXECUTE(oi, ISM_InterfaceDown);
+			OSPF_ISM_EVENT_EXECUTE(oi, ISM_InterfaceUp);
+		}
+	}
+}
+
 static int ospf_ifp_up(struct interface *ifp)
 {
 	struct ospf_interface *oi;
@@ -1683,6 +1733,8 @@ static int ospf_ifp_up(struct interface *ifp)
 	if (IS_DEBUG_OSPF(zebra, ZEBRA_INTERFACE))
 		zlog_debug("Zebra: Interface[%s] state change to up.",
 			   ifp->name);
+
+	ospf_if_default_type_update(ifp);
 
 	/* Open per-intf write socket if configured */
 	ospf = ifp->vrf->info;

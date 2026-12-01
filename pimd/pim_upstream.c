@@ -1414,16 +1414,6 @@ struct pim_upstream *pim_upstream_find(struct pim_instance *pim, pim_sgaddr *sg)
 	return up;
 }
 
-struct pim_upstream *pim_upstream_find_or_add(pim_sgaddr *sg,
-					      struct interface *incoming,
-					      int flags, const char *name)
-{
-	struct pim_interface *pim_ifp = incoming->info;
-
-	return (pim_upstream_add(pim_ifp->pim, sg, incoming, flags, name,
-				NULL));
-}
-
 void pim_upstream_ref(struct pim_upstream *up, int flags, const char *name)
 {
 	/* if a local MLAG reference is being created we need to send the mroute
@@ -1780,7 +1770,7 @@ static void pim_upstream_fhr_kat_expiry(struct pim_upstream *up)
 /* When kat is started CouldRegister can go to true. And if it does we
  * need to transition  the (S, G) on FHR to JOINED state and add reg tunnel
  * to the OIL */
-static void pim_upstream_fhr_kat_start(struct pim_upstream *up)
+void pim_upstream_fhr_kat_start(struct pim_upstream *up)
 {
 	if (pim_upstream_could_register(up)) {
 		if (PIM_DEBUG_PIM_TRACE)
@@ -2162,6 +2152,7 @@ static void pim_upstream_start_register_stop_timer(struct pim_upstream *up)
 static void pim_upstream_register_probe_timer(struct event *t)
 {
 	struct pim_upstream *up = EVENT_ARG(t);
+	struct pim_instance *pim = up->pim;
 
 	if (pim_addr_is_any(pim_upstream_current_reg_rp(up))) {
 		if (PIM_DEBUG_PIM_REG)
@@ -2177,6 +2168,16 @@ static void pim_upstream_register_probe_timer(struct event *t)
 			zlog_debug("cannot send Null register for (%s:%u:%u)%pSG, no path to RP",
 				   PIM_DEBUG_VRF(up->pim->vrf), &up->sg);
 	} else {
+		if (up->channel_oil &&
+		    (up->channel_oil->cc.lastused / 100) > pim->keep_alive_time &&
+		    I_am_RP(pim, up->sg.grp)) {
+			/* A Null-Register sent back to the local RP would restart KAT. */
+			if (PIM_DEBUG_PIM_TRACE)
+				zlog_debug("%s: (S,G)=%s Stop sending the null register; local RP and source idle",
+					   __func__, up->sg_str);
+			pim_upstream_start_register_probe_timer(up);
+			return;
+		}
 		up->reg_state = PIM_REG_JOIN_PENDING;
 		if (PIM_DEBUG_PIM_TRACE) {
 			char state_str[PIM_REG_STATE_STR_LEN];

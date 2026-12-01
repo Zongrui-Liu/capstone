@@ -802,6 +802,7 @@ struct bgp {
 #define BGP_FLAG_SHUTDOWN_NO_NOTIFY (1ULL << 48)
 /* default-originate with set-only route-map works even with empty table */
 #define BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL (1ULL << 49)
+#define BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6		 (1ULL << 50)
 
 	/* BGP default address-families.
 	 * New peers inherit enabled afi/safis from bgp instance.
@@ -1567,6 +1568,7 @@ struct peer_connection {
 	_Atomic uint32_t thread_flags;
 #define PEER_THREAD_WRITES_ON (1U << 0)
 #define PEER_THREAD_READS_ON  (1U << 1)
+#define PEER_THREAD_WRITES_PAUSED (1U << 2) /* output queue was full */
 
 	/* Packet receive and send buffer. */
 	pthread_mutex_t io_mtx;	  // guards ibuf, obuf
@@ -1614,7 +1616,7 @@ struct peer_connection {
 	struct stream *curr;
 
 	/*
-	 * Timestamp of the last outgoing messge to the peer.
+	 * Timestamp of the last outgoing message to the peer.
 	 * This timestamp is written on multiple threads and read
 	 * on the master pthread.  As such it must be atomic.
 	 */
@@ -2065,6 +2067,8 @@ struct peer {
 #define PEER_STATUS_REFRESH_PENDING (1U << 12) /* refresh request from peer */
 #define PEER_STATUS_RTT_SHUTDOWN (1U << 13) /* In shutdown state due to RTT */
 #define PEER_STATUS_GR_WAIT_EOR	    (1U << 14) /* wait for EOR */
+/* Paths-Limit tuple received in the current CAPABILITY message */
+#define PEER_STATUS_PATHS_LIMIT_MSG_RCV (1U << 15)
 	/* Configured timer values. */
 	_Atomic uint32_t holdtime;
 	_Atomic uint32_t keepalive;
@@ -2324,6 +2328,8 @@ struct peer {
 		 * BFD session does not enter the Up state.
 		 */
 		struct event *t_hold_timer;
+		/* Single-hop install held back until the egress interface is known. */
+		bool install_pending;
 	} * bfd_config;
 
 	/* hostname and domainname advertised by host */
@@ -2921,6 +2927,8 @@ extern void peer_port_unset(struct peer *peer);
 
 extern int peer_weight_set(struct peer *peer, afi_t afi, safi_t safi, uint16_t weight);
 extern int peer_weight_unset(struct peer *peer, afi_t afi, safi_t safi);
+extern int peer_soo_set(struct peer *peer, afi_t afi, safi_t safi, struct ecommunity *soo);
+extern int peer_soo_unset(struct peer *peer, afi_t afi, safi_t safi);
 
 extern int peer_timers_set(struct peer *peer, uint32_t keepalive, uint32_t holdtime);
 extern int peer_timers_unset(struct peer *peer);
@@ -3493,13 +3501,17 @@ extern void srv6_function_free(struct bgp_srv6_function *func);
 
 extern void bgp_session_reset_safe(struct peer *peer, struct listnode **nnode);
 
-/* If a clearing batch is available for 'peer', add it and return 'true',
- * else return 'false'.
+/* Add a peer to an open clearing batch. If its previous batch is already
+ * walking the RIB, move it to an open batch, creating and scheduling one
+ * if necessary. Return false for per-AFI/SAFI clearing when no batch is
+ * available; new batches are not created during daemon termination.
  */
 bool bgp_clearing_batch_add_peer(struct bgp *bgp, struct peer *peer);
 /* Check whether a dest's peer is relevant to a clearing batch */
 bool bgp_clearing_batch_check_peer(struct bgp_clearing_info *cinfo,
 				   const struct peer *peer);
+/* Check whether a clearing batch has no peers left. */
+bool bgp_clearing_batch_is_empty(const struct bgp_clearing_info *cinfo);
 /* Done with a peer clearing batch; deal with refcounts, free memory */
 void bgp_clearing_batch_completed(struct bgp_clearing_info *cinfo);
 /* Start a new batch of peers to clear */

@@ -241,6 +241,39 @@ void bgp_attr_clear_reflection(struct attr *attr)
 		bgp_attr_set_cluster(attr, NULL);
 }
 
+void bgp_attr_strip_unsent_communities(struct peer *peer, afi_t afi, safi_t safi, struct attr *attr)
+{
+	if (!CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_COMMUNITY)) {
+		struct community *comm = bgp_attr_get_community(attr);
+
+		if (comm && !comm->refcnt)
+			community_free(&comm);
+		bgp_attr_set_community(attr, NULL);
+	}
+
+	if (!CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_LARGE_COMMUNITY)) {
+		struct lcommunity *lcomm = bgp_attr_get_lcommunity(attr);
+
+		if (lcomm && !lcomm->refcnt)
+			lcommunity_free(&lcomm);
+		bgp_attr_set_lcommunity(attr, NULL);
+	}
+
+	if (!CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_EXT_COMMUNITY)) {
+		struct ecommunity *ecomm = bgp_attr_get_ecommunity(attr);
+
+		if (ecomm && !ecomm->refcnt)
+			ecommunity_free(&ecomm);
+		bgp_attr_set_ecommunity(attr, NULL);
+
+		struct ecommunity *ipv6_ecomm = bgp_attr_get_ipv6_ecommunity(attr);
+
+		if (ipv6_ecomm && !ipv6_ecomm->refcnt)
+			ecommunity_free(&ipv6_ecomm);
+		bgp_attr_set_ipv6_ecommunity(attr, NULL);
+	}
+}
+
 static void cluster_init(void)
 {
 	cluster_hash = hash_create(cluster_hash_key_make, cluster_hash_cmp,
@@ -1377,12 +1410,12 @@ unsigned int attrhash_key_make(const void *p)
 	MIX3(attr->nh_ifindex, attr->nh_lla_ifindex, attr->distance);
 	MIX(attr->bh_type);
 	MIX(bgp_attr_get_otc(attr));
-	MIX3(attr->mm_seqnum, attr->df_alg, attr->df_pref);
+	MIX3(bgp_attr_get_mm_seqnum(attr), bgp_attr_get_df_alg(attr), bgp_attr_get_df_pref(attr));
 	MIX(attr->encap_tunneltype);
 	MIX(bgp_attr_get_pmsi_tnl_type(attr));
 	if (bgp_attr_get_pmsi_tnl_type(attr) == PMSI_TNLTYPE_INGR_REPL)
 		key = jhash(bgp_attr_get_tunn_id(attr)->s6_addr, IPV6_MAX_BYTELEN, key);
-	key = jhash(&attr->rmac, sizeof(attr->rmac), key);
+	key = jhash(bgp_attr_get_rmac(attr), sizeof(struct ethaddr), key);
 	if (bgp_attr_get_nhc(attr))
 		MIX(bgp_nhc_hash_key_make(bgp_attr_get_nhc(attr)));
 	if (bgp_attr_get_ls_attr(attr))
@@ -1426,10 +1459,12 @@ bool attrhash_cmp(const void *p1, const void *p2)
 		    IPV4_ADDR_SAME(&attr1->mp_nexthop_global_in, &attr2->mp_nexthop_global_in) &&
 		    IPV4_ADDR_SAME(&attr1->originator_id, &attr2->originator_id) &&
 		    overlay_index_same(attr1, attr2) &&
-		    !memcmp(&attr1->esi, &attr2->esi, sizeof(esi_t)) &&
-		    attr1->es_flags == attr2->es_flags && attr1->mm_seqnum == attr2->mm_seqnum &&
-		    attr1->mm_sync_seqnum == attr2->mm_sync_seqnum &&
-		    attr1->df_pref == attr2->df_pref && attr1->df_alg == attr2->df_alg &&
+		    !memcmp(bgp_attr_get_esi(attr1), bgp_attr_get_esi(attr2), sizeof(esi_t)) &&
+		    bgp_attr_get_es_flags(attr1) == bgp_attr_get_es_flags(attr2) &&
+		    bgp_attr_get_mm_seqnum(attr1) == bgp_attr_get_mm_seqnum(attr2) &&
+		    bgp_attr_get_mm_sync_seqnum(attr1) == bgp_attr_get_mm_sync_seqnum(attr2) &&
+		    bgp_attr_get_df_pref(attr1) == bgp_attr_get_df_pref(attr2) &&
+		    bgp_attr_get_df_alg(attr1) == bgp_attr_get_df_alg(attr2) &&
 		    attr1->nh_ifindex == attr2->nh_ifindex &&
 		    attr1->nh_lla_ifindex == attr2->nh_lla_ifindex &&
 		    attr1->nh_flags == attr2->nh_flags && attr1->distance == attr2->distance &&
@@ -1441,7 +1476,8 @@ bool attrhash_cmp(const void *p1, const void *p2)
 		    attr1->nh_type == attr2->nh_type && attr1->bh_type == attr2->bh_type &&
 		    bgp_attr_get_otc(attr1) == bgp_attr_get_otc(attr2) &&
 		    bgp_attr_get_partial_attrs(attr1) == bgp_attr_get_partial_attrs(attr2) &&
-		    !memcmp(&attr1->rmac, &attr2->rmac, sizeof(struct ethaddr)) &&
+		    !memcmp(bgp_attr_get_rmac(attr1), bgp_attr_get_rmac(attr2),
+			    sizeof(struct ethaddr)) &&
 		    bgp_nhc_same(bgp_attr_get_nhc(attr1), bgp_attr_get_nhc(attr2)) &&
 		    bgp_ls_attr_same(bgp_attr_get_ls_attr(attr1), bgp_attr_get_ls_attr(attr2)) &&
 		    (bgp_attr_get_pmsi_tnl_type(attr1) == bgp_attr_get_pmsi_tnl_type(attr2)) &&
@@ -1485,7 +1521,8 @@ static void attr_show_all_iterator(struct hash_bucket *bucket, void *args[])
 	bool summary = *(bool *)args[2];
 	unsigned int i;
 
-	for (i = 1; i <= BGP_ATTR_MAX; i++) {
+	/* Only attribute types 1-64 have a bit in attr->flag */
+	for (i = 1; i <= 64; i++) {
 		if (CHECK_FLAG(attr->flag, 1ULL << (i - 1)))
 			counters[i]++;
 	}
@@ -3466,6 +3503,9 @@ bgp_attr_ext_communities(struct bgp_attr_parser_args *args)
 	bool proxy = false;
 	struct ecommunity *ecomm;
 	bgp_encap_types tun_type = BGP_ENCAP_TYPE_VXLAN;/*Default tunnel type*/
+	uint8_t df_alg;
+	uint8_t evpn_flags;
+	struct ethaddr rmac;
 
 	if (length == 0) {
 		bgp_attr_set_ecommunity(attr, NULL);
@@ -3488,10 +3528,11 @@ bgp_attr_ext_communities(struct bgp_attr_parser_args *args)
 					  args->total);
 
 	/* Extract DF election preference and  mobility sequence number */
-	attr->df_pref = bgp_attr_df_pref_from_ec(attr, &attr->df_alg);
+	bgp_attr_set_df_pref(attr, bgp_attr_df_pref_from_ec(attr, &df_alg));
+	bgp_attr_set_df_alg(attr, df_alg);
 
 	/* Extract MAC mobility sequence number, if any. */
-	attr->mm_seqnum = bgp_attr_mac_mobility_seqnum(attr);
+	bgp_attr_set_mm_seqnum(attr, bgp_attr_mac_mobility_seqnum(attr));
 
 	/* Check if this is a Gateway MAC-IP advertisement */
 	bgp_attr_default_gw(attr);
@@ -3500,22 +3541,25 @@ bgp_attr_ext_communities(struct bgp_attr_parser_args *args)
 	 * set but default gw ext community is present.
 	 * Use default gateway, set and propagate R-bit.
 	 */
-	if (CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW))
-		SET_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+	evpn_flags = bgp_attr_get_evpn_flags(attr);
+	if (CHECK_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW)) {
+		SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+		bgp_attr_set_evpn_flags(attr, evpn_flags);
+	}
 
 	/* Check EVPN Neighbor advertisement flags, R-bit */
 	bgp_attr_evpn_na_flag(attr, &proxy);
 	if (proxy)
-		SET_FLAG(attr->es_flags, ATTR_ES_PROXY_ADVERT);
+		bgp_attr_set_es_flags(attr, bgp_attr_get_es_flags(attr) | ATTR_ES_PROXY_ADVERT);
 
 	/* Extract the Rmac, if any */
-	if (bgp_attr_rmac(attr, &attr->rmac)) {
-		if (bgp_debug_update(peer, NULL, NULL, 1)
-		    && bgp_mac_exist(&attr->rmac))
+	if (bgp_attr_rmac(attr, &rmac)) {
+		bgp_attr_set_rmac(attr, &rmac);
+		if (bgp_debug_update(peer, NULL, NULL, 1) && bgp_mac_exist(bgp_attr_get_rmac(attr)))
 			zlog_debug("%s: router mac %pEA is self mac", __func__,
-				   &attr->rmac);
+				   bgp_attr_get_rmac(attr));
 
-		frrtrace(1, frr_bgp, upd_rmac_is_self_mac, &attr->rmac);
+		frrtrace(1, frr_bgp, upd_rmac_is_self_mac, bgp_attr_get_rmac(attr));
 	}
 
 	/* Get the tunnel type from encap extended community */
@@ -5762,7 +5806,7 @@ size_t bgp_packet_mpattr_prefix_size(afi_t afi, safi_t safi,
 			size += 1;
 		break;
 	case SAFI_BGP_LS:
-		/* TODO: add explaination */
+		/* TODO: add explanation */
 		size = 0;
 		break;
 	case SAFI_UNREACH:
@@ -6229,8 +6273,7 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	}
 
 	/* Community attribute. */
-	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_COMMUNITY) &&
-	    bgp_attr_exists(attr, BGP_ATTR_COMMUNITIES)) {
+	if (bgp_attr_exists(attr, BGP_ATTR_COMMUNITIES)) {
 		struct community *comm = NULL;
 
 		comm = bgp_attr_get_community(attr);
@@ -6252,8 +6295,7 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	/*
 	 * Large Community attribute.
 	 */
-	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_LARGE_COMMUNITY) &&
-	    bgp_attr_exists(attr, BGP_ATTR_LARGE_COMMUNITIES)) {
+	if (bgp_attr_exists(attr, BGP_ATTR_LARGE_COMMUNITIES)) {
 		if (lcom_length(bgp_attr_get_lcommunity(attr)) > 255) {
 			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
 					       BGP_ATTR_FLAG_EXTLEN |
@@ -6297,21 +6339,17 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	}
 
 	/* Extended IPv6/Communities attributes. */
-	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_SEND_EXT_COMMUNITY)) {
-		if (bgp_attr_exists(attr, BGP_ATTR_EXT_COMMUNITIES)) {
-			struct ecommunity *ecomm = bgp_attr_get_ecommunity(attr);
+	if (bgp_attr_exists(attr, BGP_ATTR_EXT_COMMUNITIES)) {
+		struct ecommunity *ecomm = bgp_attr_get_ecommunity(attr);
 
-			bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
-							BGP_ATTR_EXT_COMMUNITIES);
-		}
+		bgp_packet_ecommunity_attribute(s, peer, attr, ecomm, BGP_ATTR_EXT_COMMUNITIES);
+	}
 
-		if (bgp_attr_exists(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES)) {
-			struct ecommunity *ecomm =
-				bgp_attr_get_ipv6_ecommunity(attr);
+	if (bgp_attr_exists(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES)) {
+		struct ecommunity *ecomm = bgp_attr_get_ipv6_ecommunity(attr);
 
-			bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
-							BGP_ATTR_IPV6_EXT_COMMUNITIES);
-		}
+		bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
+						BGP_ATTR_IPV6_EXT_COMMUNITIES);
 	}
 
 	/* Label index attribute. */

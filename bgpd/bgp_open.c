@@ -791,12 +791,6 @@ static int bgp_capability_paths_limit(struct peer_connection *connection,
 		return -1;
 	}
 
-	if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
-		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
-			  "Paths-Limit: Received Paths-Limit capability without Add-Path capability");
-		return -1;
-	}
-
 	SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
 
 	while (stream_get_getp(s) + CAPABILITY_CODE_PATHS_LIMIT_LEN <= end) {
@@ -827,11 +821,67 @@ static int bgp_capability_paths_limit(struct peer_connection *connection,
 			continue;
 		}
 
+		/* A tuple with zero Paths Limit SHOULD be ignored. Do it before
+		 * marking the AFI/SAFI as received, so that a later tuple for
+		 * the same AFI/SAFI is still considered.
+		 */
+		if (!paths_limit) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s Addr-family %s/%s(afi/safi) has zero limit. Ignore the Paths-Limit capability for this AFI/SAFI",
+					   peer->host, iana_afi2str(pkt_afi),
+					   iana_safi2str(pkt_safi));
+			continue;
+		}
+
+		/* If more than one tuple is received for the same AFI/SAFI,
+		 * only the first one is considered, others MUST be ignored.
+		 */
+		if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s Addr-family %s/%s(afi/safi) already received. Ignore the duplicate Paths-Limit capability for this AFI/SAFI",
+					   peer->host, iana_afi2str(pkt_afi),
+					   iana_safi2str(pkt_safi));
+			continue;
+		}
+
 		SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV);
 		peer->addpath_paths_limit[afi][safi].receive = paths_limit;
 	}
 
 	return 0;
+}
+
+static void bgp_capability_paths_limit_check(struct peer *peer)
+{
+	afi_t afi;
+	safi_t safi;
+
+	if (!CHECK_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV))
+		return;
+
+	if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
+		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+			  "%pBP Paths-Limit: Received Paths-Limit capability without Add-Path capability, ignoring",
+			  peer);
+		UNSET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
+	}
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (!CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV))
+			continue;
+
+		if (CHECK_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV) &&
+		    CHECK_FLAG(peer->af_cap[afi][safi],
+			       PEER_CAP_ADDPATH_AF_RX_RCV | PEER_CAP_ADDPATH_AF_TX_RCV))
+			continue;
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP Paths-Limit: Addr-family %s/%s(afi/safi) not received in Add-Path capability, ignoring",
+				   peer, afi2str(afi), safi2str(safi));
+
+		UNSET_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV);
+		peer->addpath_paths_limit[afi][safi].receive = 0;
+	}
 }
 
 static int bgp_capability_enhe(struct peer_connection *connection, struct capability_header *hdr)
@@ -1561,6 +1611,8 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 		if (ret < 0)
 			return -1;
 	}
+
+	bgp_capability_paths_limit_check(peer);
 
 	/* All OPEN option is parsed.  Check capability when strict compare
 	   flag is enabled.*/

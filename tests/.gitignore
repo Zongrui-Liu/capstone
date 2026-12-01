@@ -7,11 +7,14 @@ frr_northbound*
 /bgpd/test_allowas_rmap
 /bgpd/test_aspath
 /bgpd/test_attr_parse
+/bgpd/test_bgp_attr_info
 /bgpd/test_bgp_ls_attr
+/bgpd/test_bgp_pbr
 /bgpd/test_bgp_table
 /bgpd/test_capability
 /bgpd/test_community
 /bgpd/test_ecommunity
+/bgpd/test_ecommunity_lb_float
 /bgpd/test_mp_attr
 /bgpd/test_mpath
 /bgpd/test_orf_defer
@@ -21,6 +24,7 @@ frr_northbound*
 /bgpd/test_unencodable_withdraw
 /isisd/test_fuzz_isis_tlv
 /isisd/test_fuzz_isis_tlv_tests.h
+/isisd/test_isis_crypto_auth
 /isisd/test_isis_lspdb
 /isisd/test_isis_remove_excess_adjs
 /isisd/test_isis_spf
@@ -86,5 +90,7 @@ frr_northbound*
 /ospf6d/test_grace_lsa
 /ospf6d/test_lsdb
 /ospf6d/test_lsdb_clippy.c
+/pimd/test_mld_query
 /pimd/test_pim_jp_encode
+/pimd/test_pim_staterefresh
 /zebra/test_lm_plugin

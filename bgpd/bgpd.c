@@ -2146,7 +2146,7 @@ void bgp_peer_conf_if_to_su_update(struct peer_connection *connection)
 			 * only one bnc is detached from the peer.
 			 * Although the peer is deleted, the other stale
 			 * bnc still holds the previous peer pointer
-			 * and while accesing the peer it crashes.
+			 * and while accessing the peer it crashes.
 			 */
 			bgp_unlink_nexthop_by_peer(peer);
 			hash_release(peer->bgp->connectionhash, connection);
@@ -4048,7 +4048,6 @@ static struct bgp *bgp_create(as_t *as, const char *name,
 	bgp_lock(bgp);
 
 	bgp->allow_martian = false;
-	bgp_process_queue_init(bgp);
 	bgp->heuristic_coalesce = true;
 	bgp->inst_type = inst_type;
 	bgp->vrf_id = (inst_type == BGP_INSTANCE_TYPE_DEFAULT) ? VRF_DEFAULT
@@ -4195,6 +4194,10 @@ peer_init:
 				: "VIEW",
 			n);
 	}
+
+	/* The process queue is named after name_pretty */
+	if (!hidden)
+		bgp_process_queue_init(bgp);
 
 	atomic_store_explicit(&bgp->wpkt_quanta, BGP_WRITE_PACKET_MAX,
 			      memory_order_relaxed);
@@ -4936,6 +4939,10 @@ int bgp_delete(struct bgp *bgp)
 		bgp_evpn_cleanup_per_vni_routes(bgp);
 	}
 
+	/* drop pending BGP-LU label requests before bgp_free() frees the dests */
+	if (!bm->terminating && !IS_BGP_INSTANCE_HIDDEN(bgp))
+		bgp_lp_release_instance_lu(bgp);
+
 	bgp_cleanup_routes(bgp);
 
 	if (bm->bgp_evpn == bgp) {
@@ -5670,7 +5677,7 @@ static const struct peer_flag_action peer_flag_action_list[] = {
 	{ PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW, 0, peer_change_none },
 	{ PEER_FLAG_CAPABILITY_FQDN, 0, peer_change_none },
 	{ PEER_FLAG_AS_LOOP_DETECTION, 0, peer_change_reset },
-	{ PEER_FLAG_EXTENDED_LINK_BANDWIDTH, 0, peer_change_none },
+	{ PEER_FLAG_EXTENDED_LINK_BANDWIDTH, 0, peer_change_reset },
 	{ PEER_FLAG_LONESOUL, 0, peer_change_reset_out },
 	{ PEER_FLAG_TCP_MSS, 0, peer_change_none },
 	{ PEER_FLAG_CAPABILITY_LINK_LOCAL, 0, peer_change_none },
@@ -6712,12 +6719,9 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 {
 	struct peer *member;
 	struct listnode *node, *nnode;
-	struct update_subgroup *subgrp;
 
 	/* Set flag and configuration on peer. */
 	peer_af_flag_set(peer, afi, safi, PEER_FLAG_DEFAULT_ORIGINATE);
-
-	subgrp = peer_subgroup(peer, afi, safi);
 
 	if (rmap) {
 		if (!peer->bgp->rmap_def_originate_eval_timer)
@@ -6735,17 +6739,6 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 				      peer->default_rmap[afi][safi].name);
 			}
 
-			/*
-			 * When there is a change in route-map policy,
-			 * this flow gets triggered. Since, the default
-			 * route is already originated, the flag is set.
-			 * The flag should be unset here,
-			 * to trigger the flow of sending update message.
-			 */
-			if (subgrp)
-				UNSET_FLAG(subgrp->sflags,
-					   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-
 			route_map_counter_decrement(map);
 			peer->default_rmap[afi][safi].name =
 				XSTRDUP(MTYPE_ROUTE_MAP_NAME, rmap);
@@ -6762,15 +6755,6 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 			      peer->default_rmap[afi][safi].name);
 		}
 
-		/*
-		 * This is triggered in case of route-map deletion.
-		 * The flag needs to be unset, to trigger the flow
-		 * of sending an update message.
-		 */
-		if (subgrp)
-			UNSET_FLAG(subgrp->sflags,
-				   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-
 		route_map_counter_decrement(map);
 		peer->default_rmap[afi][safi].name = NULL;
 		peer->default_rmap[afi][safi].map = NULL;
@@ -6778,11 +6762,16 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 
 	/* Check if handling a regular peer. */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
-		/* Update peer route announcements. */
+		/*
+		 * Originate the synthesized default.  Since default-originate
+		 * affects update-group membership, the adjust call may move the
+		 * peer to a new subgroup, leaving queued work behind.  A full
+		 * table walk via bgp_announce_route() rebuilds any lost work.
+		 */
 		if (peer_established(peer->connection) &&
 		    peer->afc_nego[afi][safi]) {
 			update_group_adjust_peer(peer_af_find(peer, afi, safi));
-			bgp_default_originate(peer, afi, safi, false);
+			bgp_default_originate_config(peer, afi, safi);
 			bgp_announce_route(peer, afi, safi, false);
 		}
 
@@ -6824,12 +6813,14 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 			route_map_counter_increment(route_map);
 		}
 
-		/* Update peer route announcements. */
+		/*
+		 * Originate the synthesized default and rebuild any queued
+		 * work lost due to update-group membership change.
+		 */
 		if (peer_established(member->connection) &&
 		    member->afc_nego[afi][safi]) {
-			update_group_adjust_peer(
-				peer_af_find(member, afi, safi));
-			bgp_default_originate(member, afi, safi, false);
+			update_group_adjust_peer(peer_af_find(member, afi, safi));
+			bgp_default_originate_config(member, afi, safi);
 			bgp_announce_route(member, afi, safi, false);
 		}
 	}
@@ -6868,13 +6859,22 @@ int peer_default_originate_unset(struct peer *peer, afi_t afi, safi_t safi)
 		peer->default_rmap[afi][safi].map = NULL;
 	}
 
-	/* Check if handling a regular peer. */
+	/*
+	 * Check if handling a regular peer.  Since default-originate affects
+	 * update-group membership, the adjust call may move the peer to a new
+	 * subgroup, leaving queued work behind.  A full table walk via
+	 * bgp_announce_route() rebuilds any lost work.
+	 */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
-		/* Update peer route announcements. */
 		if (peer_established(peer->connection) &&
 		    peer->afc_nego[afi][safi]) {
 			update_group_adjust_peer(peer_af_find(peer, afi, safi));
-			bgp_default_originate(peer, afi, safi, true);
+			if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE))
+				/* Inherited from peer-group, re-originate */
+				bgp_default_originate_config(peer, afi, safi);
+			else
+				/* Fully removed, withdraw and advertise table */
+				bgp_default_originate_unconfig(peer, afi, safi);
 			bgp_announce_route(peer, afi, safi, false);
 		}
 
@@ -6909,11 +6909,14 @@ int peer_default_originate_unset(struct peer *peer, afi_t afi, safi_t safi)
 		member->default_rmap[afi][safi].name = NULL;
 		member->default_rmap[afi][safi].map = NULL;
 
-		/* Update peer route announcements. */
+		/*
+		 * Withdraw synthesized default and rebuild any queued work
+		 * lost due to update-group membership change.
+		 */
 		if (peer_established(member->connection) &&
 		    member->afc_nego[afi][safi]) {
 			update_group_adjust_peer(peer_af_find(member, afi, safi));
-			bgp_default_originate(member, afi, safi, true);
+			bgp_default_originate_unconfig(member, afi, safi);
 			bgp_announce_route(member, afi, safi, false);
 		}
 	}
@@ -7120,6 +7123,70 @@ int peer_weight_unset(struct peer *peer, afi_t afi, safi_t safi)
 	}
 
 	return 0;
+}
+
+int peer_soo_set(struct peer *peer, afi_t afi, safi_t safi, struct ecommunity *soo)
+{
+	struct peer *member;
+	struct listnode *node, *nnode;
+
+	/* Same value: only record that it is explicitly configured. */
+	if (ecommunity_match(peer->soo[afi][safi], soo))
+		return peer_af_flag_set(peer, afi, safi, PEER_FLAG_SOO);
+
+	ecommunity_free(&peer->soo[afi][safi]);
+	peer->soo[afi][safi] = ecommunity_dup(soo);
+
+	/*
+	 * Set the value on peer-group members before touching the flag: the
+	 * flag change resets their sessions, and routes learned afterwards
+	 * must be tagged with the new value.
+	 */
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
+			/* Skip peers with overridden configuration. */
+			if (CHECK_FLAG(member->af_flags_override[afi][safi], PEER_FLAG_SOO))
+				continue;
+
+			ecommunity_free(&member->soo[afi][safi]);
+			member->soo[afi][safi] = ecommunity_dup(soo);
+		}
+	}
+
+	/* Toggle the flag so that the change action runs for a new value too. */
+	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO);
+
+	return peer_af_flag_set(peer, afi, safi, PEER_FLAG_SOO);
+}
+
+int peer_soo_unset(struct peer *peer, afi_t afi, safi_t safi)
+{
+	struct peer *member;
+	struct listnode *node, *nnode;
+	struct ecommunity *group_soo;
+
+	ecommunity_free(&peer->soo[afi][safi]);
+
+	/* Inherit configuration from peer-group if peer is member. */
+	if (peer_group_active(peer)) {
+		group_soo = peer->group->conf->soo[afi][safi];
+		if (group_soo)
+			peer->soo[afi][safi] = ecommunity_dup(group_soo);
+
+		return peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO);
+	}
+
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
+			/* Skip peers with overridden configuration. */
+			if (CHECK_FLAG(member->af_flags_override[afi][safi], PEER_FLAG_SOO))
+				continue;
+
+			ecommunity_free(&member->soo[afi][safi]);
+		}
+	}
+
+	return peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO);
 }
 
 int peer_timers_set(struct peer *peer, uint32_t keepalive, uint32_t holdtime)
@@ -9461,8 +9528,6 @@ int peer_clear(struct peer *peer, struct listnode **nnode)
 int peer_clear_soft(struct peer *peer, afi_t afi, safi_t safi,
 		    enum bgp_clear_type stype)
 {
-	struct peer_af *paf;
-
 	if (!peer_established(peer->connection))
 		return 0;
 
@@ -9471,17 +9536,8 @@ int peer_clear_soft(struct peer *peer, afi_t afi, safi_t safi,
 
 	peer->rtt = sockopt_tcp_rtt(peer->connection->fd);
 
-	if (stype == BGP_CLEAR_SOFT_OUT || stype == BGP_CLEAR_SOFT_BOTH) {
-		/* Clear the "neighbor x.x.x.x default-originate" flag */
-		paf = peer_af_find(peer, afi, safi);
-		if (paf && paf->subgroup
-		    && CHECK_FLAG(paf->subgroup->sflags,
-				  SUBGRP_STATUS_DEFAULT_ORIGINATE))
-			UNSET_FLAG(paf->subgroup->sflags,
-				   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-
+	if (stype == BGP_CLEAR_SOFT_OUT || stype == BGP_CLEAR_SOFT_BOTH)
 		bgp_announce_route(peer, afi, safi, true);
-	}
 
 	if (stype == BGP_CLEAR_SOFT_IN_ORF_PREFIX) {
 		if (CHECK_FLAG(peer->af_cap[afi][safi],
@@ -10206,6 +10262,11 @@ bool bgp_clearing_batch_check_peer(struct bgp_clearing_info *cinfo,
 	return (p != NULL);
 }
 
+bool bgp_clearing_batch_is_empty(const struct bgp_clearing_info *cinfo)
+{
+	return bgp_clearing_hash_count(&cinfo->peers) == 0;
+}
+
 /*
  * Done with a peer clearing batch; deal with refcounts, free memory
  */
@@ -10229,31 +10290,100 @@ void bgp_clearing_batch_completed(struct bgp_clearing_info *cinfo)
 	bgp_clearing_batch_free(cinfo->bgp, &cinfo);
 }
 
-/* If a clearing batch is available for 'peer', add it and return 'true',
- * else return 'false'.
+/* Remove 'peer' from its clearing batch without calling peer_unlock().
+ * On success, the caller will use the batch's existing peer_lock()
+ * reference in another batch without calling peer_lock() again, or release
+ * that reference with peer_unlock() if no new batch is available.
+ * Return true if the peer was removed.
  */
-bool bgp_clearing_batch_add_peer(struct bgp *bgp, struct peer *peer)
+static bool bgp_clearing_batch_drop_peer(struct bgp *bgp, struct peer *peer)
 {
 	struct bgp_clearing_info *cinfo;
 
-	cinfo = bgp_clearing_info_first(&bgp->clearing_list);
+	frr_each (bgp_clearing_info, &bgp->clearing_list, cinfo) {
+		if (!bgp_clearing_batch_check_peer(cinfo, peer))
+			continue;
 
-	if (cinfo && CHECK_FLAG(cinfo->flags, BGP_CLEARING_INFO_FLAG_OPEN)) {
-		if (!CHECK_FLAG(peer->flags, PEER_FLAG_CLEARING_BATCH)) {
-			/* Add a peer ref */
-			peer_lock(peer);
+		bgp_clearing_hash_del(&cinfo->peers, peer);
 
-			bgp_clearing_hash_add(&cinfo->peers, peer);
-			SET_FLAG(peer->flags, PEER_FLAG_CLEARING_BATCH);
-
-			if (bgp_debug_neighbor_events(peer))
-				zlog_debug("%s: peer %pBP batched in %#x", __func__,
-					   peer, cinfo->id);
-		}
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%s: peer %pBP taken out of batch %#x", __func__, peer,
+				   cinfo->id);
 		return true;
 	}
 
 	return false;
+}
+
+/* A peer's clearing flag may belong to an older batch already walking the
+ * RIB. For example, a GR peer going down has its paths marked STALE. If GR
+ * is then disabled, peer_nsf_stop() cancels the timers and requests another
+ * clear, but the old walk does not revisit paths it already marked STALE.
+ * Move the peer to an open batch so a fresh walk uses its current state.
+ * Create and schedule a batch if needed, keeping completion owned by a
+ * batch even when the peer has no routes.
+ */
+bool bgp_clearing_batch_add_peer(struct bgp *bgp, struct peer *peer)
+{
+	struct bgp_clearing_info *cinfo;
+	bool has_old_batch_ref = false;
+
+	cinfo = bgp_clearing_info_first(&bgp->clearing_list);
+	/* A closed head batch has already started its RIB walk and cannot
+	 * accept peers. Treat it as no open batch being available.
+	 */
+	if (cinfo && !CHECK_FLAG(cinfo->flags, BGP_CLEARING_INFO_FLAG_OPEN))
+		cinfo = NULL;
+
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_CLEARING_BATCH)) {
+		/* If the flag is set and the peer belongs to the current open
+		 * batch, its RIB walk has not started, so no new walk is needed.
+		 */
+		if (cinfo && bgp_clearing_batch_check_peer(cinfo, peer))
+			return true;
+
+		has_old_batch_ref = bgp_clearing_batch_drop_peer(bgp, peer);
+		assertf(has_old_batch_ref,
+			"peer %pBP has PEER_FLAG_CLEARING_BATCH set but no clearing batch", peer);
+	}
+
+	/* The peer was not part of an in-flight batch and the new batch is
+	 * not open. Do not create a new batch in this case.
+	 */
+	if (!cinfo && !has_old_batch_ref)
+		return false;
+
+	/* The peer was removed from an in-flight batch, but no open batch
+	 * exists. Start a new batch so a fresh walk owns its completion.
+	 */
+	if (!cinfo) {
+		/* During termination, release the old batch's peer_lock() and
+		 * clear the flag so the caller uses the per-AFI/SAFI fallback.
+		 */
+		if (bm->terminating) {
+			UNSET_FLAG(peer->flags, PEER_FLAG_CLEARING_BATCH);
+			peer_unlock(peer);
+			return false;
+		}
+
+		bgp_clearing_batch_begin(bgp);
+		cinfo = bgp_clearing_info_first(&bgp->clearing_list);
+
+		/* Schedule once; later requests must not postpone the walk. */
+		bgp_clearing_batch_end_event_start(bgp);
+	}
+
+	/* Reuse the old batch's peer_lock() reference, or take a new one. */
+	if (!has_old_batch_ref)
+		peer_lock(peer);
+
+	bgp_clearing_hash_add(&cinfo->peers, peer);
+	SET_FLAG(peer->flags, PEER_FLAG_CLEARING_BATCH);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s: peer %pBP batched in %#x", __func__, peer, cinfo->id);
+
+	return true;
 }
 
 /*

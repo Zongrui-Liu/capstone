@@ -2148,10 +2148,12 @@ DEFUNSH(VTYSH_OSPFD, router_ospf, router_ospf_cmd,
 #endif /* HAVE_OSPFD */
 
 #ifdef HAVE_EIGRPD
-DEFUNSH(VTYSH_EIGRPD, router_eigrp, router_eigrp_cmd, "router eigrp (1-65535) [vrf NAME]",
+DEFUNSH(VTYSH_EIGRPD, router_eigrp, router_eigrp_cmd,
+	"router eigrp <(1-65535)|WORD> [vrf NAME]",
 	"Enable a routing process\n"
 	"Start EIGRP configuration\n"
 	"AS number to use\n"
+	"EIGRP named-mode instance name\n"
 	VRF_CMD_HELP_STR)
 {
 	vty->node = EIGRP_NODE;
@@ -4769,7 +4771,7 @@ static void execute_command(const char *command, char *argv[])
 		/* This is child process. */
 		execvp(command, (char *const *)argv);
 
-		/* When execlp suceed, this part is not executed. */
+		/* When execlp succeed, this part is not executed. */
 		fprintf(stderr, "Can't execute %s: %s\n", command,
 			safe_strerror(errno));
 		exit(1);
@@ -5060,10 +5062,10 @@ static int vtysh_connect(struct vtysh_client *vclient)
 
 	sock = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (sock < 0) {
-#ifdef DEBUG
+#ifdef VTYSH_DEBUG
 		fprintf(stderr, "vtysh_connect(%s): socket = %s\n", path,
 			safe_strerror(errno));
-#endif /* DEBUG */
+#endif /* VTYSH_DEBUG */
 		return -1;
 	}
 
@@ -5078,24 +5080,24 @@ static int vtysh_connect(struct vtysh_client *vclient)
 
 	ret = connect(sock, (struct sockaddr *)&addr, len);
 	if (ret < 0) {
-#ifdef DEBUG
+#ifdef VTYSH_DEBUG
 		fprintf(stderr, "vtysh_connect(%s): connect = %s\n", path,
 			safe_strerror(errno));
-#endif /* DEBUG */
+#endif /* VTYSH_DEBUG */
 		close(sock);
 		return -1;
 	}
 
 	/*
 	 * Increasing the RECEIVE socket buffer size so that the socket can hold
-	 * after receving from other process.
+	 * after receiving from other process.
 	 */
 	ret = setsockopt_so_recvbuf(sock, rcvbufsize);
 	if (ret <= 0) {
-#ifdef DEBUG
+#ifdef VTYSH_DEBUG
 		fprintf(stderr, "Cannot set socket %d rcv buffer size, %s\n",
 			sock, safe_strerror(errno));
-#endif /* DEBUG */
+#endif /* VTYSH_DEBUG */
 		close(sock);
 		return -1;
 	}
@@ -5632,6 +5634,10 @@ void vtysh_init_vty(void)
 	/* eigrpd */
 #ifdef HAVE_EIGRPD
 	install_element(CONFIG_NODE, &router_eigrp_cmd);
+	/* Allow `router eigrp ...` to re-enter global router mode directly from
+	 * any EIGRP submode.  The daemon owns the XPath/context rewind.
+	 */
+	install_element(EIGRP_NODE, &router_eigrp_cmd);
 	install_element(EIGRP_NODE, &vtysh_exit_eigrpd_cmd);
 	install_element(EIGRP_NODE, &vtysh_quit_eigrpd_cmd);
 	install_element(EIGRP_NODE, &vtysh_end_all_cmd);

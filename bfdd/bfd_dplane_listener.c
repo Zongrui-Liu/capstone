@@ -18,6 +18,11 @@
  * `-e` sets the Required Min Echo RX it reports for the peer, and the
  * dump shows the echo interval the daemon asked for in return.
  *
+ * With `-n <count>` it sends that many ECHO_REQUESTs before each counters
+ * reply, as a data plane does when it has something else to tell the
+ * daemon at that moment. `-g <ms>` pauses between them and the reply;
+ * without it they go out in the same write.
+ *
  * Copyright (C) 2026 Abdul Wasey <awasey8905@gmail.com>
  */
 
@@ -66,6 +71,7 @@ struct listener_auth_key {
 	uint8_t type;
 	uint8_t key_id;
 	uint8_t key_len;
+	uint8_t flags;
 	int64_t send_start;
 	int64_t send_end;
 	int64_t accept_start;
@@ -82,6 +88,12 @@ struct listener_glob {
 	/* Declared on every connection when `caps_set`, `-c`. */
 	uint64_t caps;
 	bool caps_set;
+
+	/* `-n`, `-g`: ECHO_REQUESTs ahead of every counters reply, and the
+	 * pause in milliseconds before the reply.
+	 */
+	unsigned int noise;
+	unsigned int noise_gap;
 
 	unsigned long connections;
 	unsigned long msg_count[BFD_DPLANE_MSG_TYPES];
@@ -110,6 +122,10 @@ struct listener_glob {
 
 	uint32_t sessions[BFD_DPLANE_MAX_SESSIONS];
 	size_t session_count;
+
+	/* The interface each session last arrived with, by `sessions` slot. */
+	uint32_t session_ifindex[BFD_DPLANE_MAX_SESSIONS];
+	char session_ifname[BFD_DPLANE_MAX_SESSIONS][sizeof(((struct bfddp_session *)0)->ifname) + 1];
 };
 
 /* Set by SIGUSR2; the connection loop withdraws the capabilities. */
@@ -150,14 +166,36 @@ static bool session_add(uint32_t lid)
 
 static void session_del(uint32_t lid)
 {
+	size_t i, last;
+
+	for (i = 0; i < glob->session_count; i++) {
+		if (glob->sessions[i] != lid)
+			continue;
+
+		last = glob->session_count - 1;
+		glob->sessions[i] = glob->sessions[last];
+		glob->session_ifindex[i] = glob->session_ifindex[last];
+		memcpy(glob->session_ifname[i], glob->session_ifname[last],
+		       sizeof(glob->session_ifname[i]));
+		glob->session_count--;
+		return;
+	}
+}
+
+/* Keep the interface a registration, first or repeated, came with. */
+static void session_set_iface(const struct bfddp_session *session)
+{
+	uint32_t lid = ntohl(session->lid);
 	size_t i;
 
 	for (i = 0; i < glob->session_count; i++) {
 		if (glob->sessions[i] != lid)
 			continue;
 
-		glob->sessions[i] = glob->sessions[glob->session_count - 1];
-		glob->session_count--;
+		glob->session_ifindex[i] = ntohl(session->ifindex);
+		/* Need not be NUL-terminated; the slot has room for one. */
+		memcpy(glob->session_ifname[i], session->ifname, sizeof(session->ifname));
+		glob->session_ifname[i][sizeof(session->ifname)] = '\0';
 		return;
 	}
 }
@@ -200,18 +238,23 @@ static void sigusr1_handler(int signum)
 	fprintf(out, "Auth last lid: %u\n", glob->auth_lid);
 	fprintf(out, "Auth last key count: %zu\n", glob->auth_key_count);
 	for (i = 0; i < glob->auth_key_count; i++)
-		fprintf(out, "  auth key: id %u type %u len %u send %lld %lld accept %lld %lld\n",
+		fprintf(out,
+			"  auth key: id %u type %u len %u send %lld %lld accept %lld %lld flags %u\n",
 			glob->auth_key[i].key_id, glob->auth_key[i].type,
 			glob->auth_key[i].key_len, (long long)glob->auth_key[i].send_start,
 			(long long)glob->auth_key[i].send_end,
 			(long long)glob->auth_key[i].accept_start,
-			(long long)glob->auth_key[i].accept_end);
+			(long long)glob->auth_key[i].accept_end, glob->auth_key[i].flags);
 	fprintf(out, "Echo requested: %s\n", glob->echo_flag ? "yes" : "no");
 	fprintf(out, "Echo interval requested: %u\n", glob->echo_tx_requested);
 
 	fprintf(out, "Sessions registered: %zu\n", glob->session_count);
 	for (i = 0; i < glob->session_count; i++)
 		fprintf(out, "  lid: %u\n", glob->sessions[i]);
+	for (i = 0; i < glob->session_count; i++)
+		fprintf(out, "  interface: lid %u ifindex %u ifname %s\n", glob->sessions[i],
+			glob->session_ifindex[i],
+			glob->session_ifname[i][0] ? glob->session_ifname[i] : "-");
 
 	fprintf(out, "====================================\n\n");
 	fflush(out);
@@ -272,23 +315,59 @@ static bool create_listen_sock(int port, int *sock_p)
 	return true;
 }
 
+/* Append an ECHO_REQUEST to `buf` at `off`; returns its length. */
+static size_t put_echo_request(uint8_t *buf, size_t off)
+{
+	struct bfddp_message msg = {};
+	uint16_t len = sizeof(struct bfddp_message_header) + sizeof(struct bfddp_echo);
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+
+	msg.header.version = BFD_DP_VERSION;
+	msg.header.type = htons(ECHO_REQUEST);
+	msg.header.length = htons(len);
+	msg.data.echo.dp_time = htobe64((uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000);
+	memcpy(buf + off, &msg, len);
+
+	return len;
+}
+
 /*
- * Answer a counter request. The values are all zero: the tests care that
- * a well formed reply arrives and that the connection survives, not what
- * the numbers are.
+ * Answer a counter request. Control packets in is the number of this
+ * reply and control packets out the session's own discriminator, so a
+ * test can tell a stale reply, or one given to another session, from
+ * the right one.
  */
 static bool send_counters_reply(int sock, uint16_t id, uint32_t lid)
 {
 	struct bfddp_message msg = {};
 	uint16_t len = sizeof(struct bfddp_message_header) + sizeof(struct bfddp_session_counters);
+	size_t elen = sizeof(struct bfddp_message_header) + sizeof(struct bfddp_echo);
+	uint8_t buf[BFD_DPLANE_BUFSIZ];
+	size_t off = 0;
+	unsigned int i;
+
+	for (i = 0; i < glob->noise && off + elen + len <= sizeof(buf); i++)
+		off += put_echo_request(buf, off);
+	if (off && glob->noise_gap) {
+		if (write(sock, buf, off) != (ssize_t)off)
+			return false;
+		usleep(glob->noise_gap * 1000);
+		off = 0;
+	}
 
 	msg.header.version = BFD_DP_VERSION;
 	msg.header.type = htons(BFD_SESSION_COUNTERS);
 	msg.header.id = id;
 	msg.header.length = htons(len);
 	msg.data.session_counters.lid = lid;
+	msg.data.session_counters.control_input_packets = htobe64(glob->counter_replies + 1);
+	msg.data.session_counters.control_output_packets = htobe64(ntohl(lid));
+	memcpy(buf + off, &msg, len);
+	off += len;
 
-	if (write(sock, &msg, len) != len) {
+	if (write(sock, buf, off) != (ssize_t)off) {
 		fprintf(glob->output_file, "Failed to send counters: %s\n", strerror(errno));
 		return false;
 	}
@@ -405,6 +484,7 @@ static void record_auth_keys(const struct bfddp_message *msg)
 		glob->auth_key[i].type = keys[i].type;
 		glob->auth_key[i].key_id = keys[i].key_id;
 		glob->auth_key[i].key_len = keys[i].key_len;
+		glob->auth_key[i].flags = keys[i].flags;
 		glob->auth_key[i].send_start = (int64_t)be64toh((uint64_t)keys[i].send.start);
 		glob->auth_key[i].send_end = (int64_t)be64toh((uint64_t)keys[i].send.end);
 		glob->auth_key[i].accept_start = (int64_t)be64toh((uint64_t)keys[i].accept.start);
@@ -432,6 +512,7 @@ static void handle_message(int sock, const struct bfddp_message *msg)
 		glob->echo_tx_requested = ntohl(msg->data.session.min_echo_tx);
 		if (session_add(ntohl(msg->data.session.lid)))
 			send_state_change(sock, &msg->data.session);
+		session_set_iface(&msg->data.session);
 		break;
 	case DP_DELETE_SESSION:
 		session_del(ntohl(msg->data.session.lid));
@@ -582,7 +663,7 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 
-	while ((r = getopt(argc, argv, "c:de:o:p:z:")) != -1) {
+	while ((r = getopt(argc, argv, "c:de:g:n:o:p:z:")) != -1) {
 		switch (r) {
 		case 'c':
 			glob->caps = strtoull(optarg, NULL, 0);
@@ -593,6 +674,12 @@ int main(int argc, char **argv)
 			break;
 		case 'e':
 			glob->echo_rx = strtoul(optarg, NULL, 10);
+			break;
+		case 'g':
+			glob->noise_gap = strtoul(optarg, NULL, 10);
+			break;
+		case 'n':
+			glob->noise = strtoul(optarg, NULL, 10);
 			break;
 		case 'o':
 			output_file = optarg;

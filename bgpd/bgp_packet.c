@@ -484,8 +484,16 @@ void bgp_generate_updgrp_packets(struct event *event)
 	 * let's stop adding to the outq if we are
 	 * already at the limit.
 	 */
-	if (connection->obuf->count >= bm->outq_limit) {
-		bgp_write_proceed_actions(connection);
+	bool outq_full;
+
+	frr_with_mutex (&connection->io_mtx) {
+		outq_full = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) ||
+			    connection->obuf->count >= bm->outq_limit;
+		if (outq_full)
+			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
+	}
+
+	if (outq_full) {
 		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 		return;
 	}
@@ -3001,7 +3009,6 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 	iana_safi_t pkt_safi;
 	safi_t safi;
 	struct stream *s;
-	struct peer_af *paf;
 	uint8_t subtype;
 	bgp_size_t msg_length =
 		size - (BGP_MSG_ROUTE_REFRESH_MIN_SIZE - BGP_HEADER_SIZE);
@@ -3277,19 +3284,6 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 		UNSET_FLAG(peer->af_sflags[afi][safi],
 			   PEER_STATUS_ORF_WAIT_REFRESH);
 
-	paf = peer_af_find(peer, afi, safi);
-	if (paf && paf->subgroup) {
-		/* If the peer is configured for default-originate clear the
-		 * SUBGRP_STATUS_DEFAULT_ORIGINATE flag so that we will
-		 * re-advertise the
-		 * default
-		 */
-		if (CHECK_FLAG(paf->subgroup->sflags,
-			       SUBGRP_STATUS_DEFAULT_ORIGINATE))
-			UNSET_FLAG(paf->subgroup->sflags,
-				   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-	}
-
 	if (bgp_debug_neighbor_events(peer))
 		zlog_debug("%pBP rcvd route-refresh (REQUEST) for %s/%s", peer, afi2str(afi),
 			   safi2str(safi));
@@ -3353,7 +3347,7 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 		if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
 			flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
 				  "Paths-Limit: Received Paths-Limit capability without Add-Path capability");
-			goto ignore;
+			return;
 		}
 
 		SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
@@ -3366,7 +3360,7 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 
 			memcpy(&bpl, data, sizeof(bpl));
 			pkt_afi = ntohs(bpl.afi);
-			pkt_safi = safi_int2iana(bpl.safi);
+			pkt_safi = bpl.safi;
 			paths_limit = ntohs(bpl.paths_limit);
 
 			if (bgp_debug_neighbor_events(peer))
@@ -3394,6 +3388,38 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 				goto ignore;
 			}
 
+			/* A tuple with zero Paths Limit SHOULD be ignored. Do
+			 * it before marking the AFI/SAFI as received, so that
+			 * a later tuple for the same AFI/SAFI is still
+			 * considered.
+			 */
+			if (!paths_limit) {
+				if (bgp_debug_neighbor_events(peer))
+					zlog_debug("%s Addr-family %s/%s(afi/safi) has zero limit. Ignore the Paths-Limit capability for this AFI/SAFI",
+						   peer->host, iana_afi2str(pkt_afi),
+						   iana_safi2str(pkt_safi));
+				goto ignore;
+			}
+
+			/* If more than one tuple is received for the same
+			 * AFI/SAFI, only the first one is considered, others
+			 * MUST be ignored. This covers all Paths-Limit
+			 * capabilities in the same message, because
+			 * bgp_capability_msg_parse() clears the flag only
+			 * once per message. A tuple received in a previous
+			 * message is replaced, though.
+			 */
+			if (CHECK_FLAG(peer->af_sflags[afi][safi],
+				       PEER_STATUS_PATHS_LIMIT_MSG_RCV)) {
+				if (bgp_debug_neighbor_events(peer))
+					zlog_debug("%s Addr-family %s/%s(afi/safi) already received. Ignore the duplicate Paths-Limit capability for this AFI/SAFI",
+						   peer->host, iana_afi2str(pkt_afi),
+						   iana_safi2str(pkt_safi));
+				goto ignore;
+			}
+
+			SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
+
 			SET_FLAG(peer->af_cap[afi][safi],
 				 PEER_CAP_PATHS_LIMIT_AF_RCV);
 			peer->addpath_paths_limit[afi][safi].receive =
@@ -3402,10 +3428,14 @@ ignore:
 			data += CAPABILITY_CODE_PATHS_LIMIT_LEN;
 		}
 	} else {
+		/* The capability is removed, so a later SET in the same
+		 * message is not a duplicate of the tuples removed here.
+		 */
 		FOREACH_AFI_SAFI (afi, safi) {
 			UNSET_FLAG(peer->af_cap[afi][safi],
 				   PEER_CAP_PATHS_LIMIT_AF_RCV);
 			peer->addpath_paths_limit[afi][safi].receive = 0;
+			UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
 		}
 
 		UNSET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
@@ -3746,7 +3776,7 @@ static void bgp_dynamic_capability_llgr(uint8_t *pnt, int action,
 
 			memcpy(&graf, data, sizeof(graf));
 			pkt_afi = ntohs(graf.afi);
-			pkt_safi = safi_int2iana(graf.safi);
+			pkt_safi = graf.safi;
 
 			/* Stale time is after AFI/SAFI/flags.
 			 * It's encoded as 24 bits (= 3 bytes), so we need to
@@ -3853,7 +3883,7 @@ static void bgp_dynamic_capability_graceful_restart(uint8_t *pnt, int action,
 
 			memcpy(&graf, data, sizeof(graf));
 			pkt_afi = ntohs(graf.afi);
-			pkt_safi = safi_int2iana(graf.safi);
+			pkt_safi = graf.safi;
 
 			/* Convert AFI, SAFI to internal values, check. */
 			if (bgp_map_afi_safi_iana2int(pkt_afi, pkt_safi, &afi,
@@ -3965,6 +3995,12 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 	iana_safi_t pkt_safi;
 	safi_t safi;
 	const char *capability;
+
+	/* Start every CAPABILITY message with no Paths-Limit tuple received,
+	 * so a later message can update the limit.
+	 */
+	FOREACH_AFI_SAFI (afi, safi)
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
 
 	end = pnt + length;
 

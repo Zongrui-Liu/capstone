@@ -1808,15 +1808,9 @@ DEFUN_NOSH (router_bgp,
 			vty_out(vty, "BGP instance not found\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-		/*
-		 * If we just instantiated the default instance, complete
-		 * any pending VRF-VPN leaking that was configured via
-		 * earlier "router bgp X vrf FOO" blocks.
-		 */
-		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
+
+		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			bgp_need_listening(bgp, vty);
-			vpn_leak_postchange_all();
-		}
 
 		if (inst_type == BGP_INSTANCE_TYPE_VRF || IS_BGP_INSTANCE_HIDDEN(bgp)) {
 			bgp_vpn_leak_export(bgp);
@@ -2180,6 +2174,10 @@ DEFUN (bgp_cluster_id,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	if (CHECK_FLAG(bgp->config, BGP_CONFIG_CLUSTER_ID) &&
+	    IPV4_ADDR_SAME(&bgp->cluster_id, &cluster))
+		return CMD_SUCCESS;
+
 	bgp_cluster_id_set(bgp, &cluster);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -2196,6 +2194,10 @@ DEFUN (no_bgp_cluster_id,
        "Route-Reflector Cluster-id as 32 bit quantity\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!CHECK_FLAG(bgp->config, BGP_CONFIG_CLUSTER_ID))
+		return CMD_SUCCESS;
+
 	bgp_cluster_id_unset(bgp);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -3016,7 +3018,8 @@ static void bgp_config_write_maxpaths(struct vty *vty, struct bgp *bgp,
 			bgp->maxpaths[afi][safi].maxpaths_ebgp);
 	}
 
-	if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+	if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+	    bgp->maxpaths[afi][safi].same_clusterlen) {
 		vty_out(vty, "  maximum-paths ibgp %d",
 			bgp->maxpaths[afi][safi].maxpaths_ibgp);
 		if (bgp->maxpaths[afi][safi].same_clusterlen)
@@ -3174,6 +3177,9 @@ DEFUN (bgp_client_to_client_reflection,
        "reflection of routes allowed\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (!CHECK_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT))
+		return CMD_SUCCESS;
+
 	UNSET_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -3189,6 +3195,9 @@ DEFUN (no_bgp_client_to_client_reflection,
        "reflection of routes allowed\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT))
+		return CMD_SUCCESS;
+
 	SET_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -4566,6 +4575,31 @@ DEFPY (bgp_bestpath_use_imported_attrs,
 	return CMD_SUCCESS;
 }
 
+DEFPY (bgp_bestpath_prefer_mpls_over_srv6,
+       bgp_bestpath_prefer_mpls_over_srv6_cmd,
+       "[no$no] bgp bestpath prefer-mpls-over-srv6",
+       NO_STR
+       BGP_STR
+       "Change the default bestpath selection\n"
+       "Prefer the MPLS path over the SRv6 path\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (no) {
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			UNSET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	} else {
+		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			SET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	}
+
+	return CMD_SUCCESS;
+}
+
 /* "bgp bestpath as-path confed" configuration.  */
 DEFUN (bgp_bestpath_aspath_confed,
        bgp_bestpath_aspath_confed_cmd,
@@ -5035,6 +5069,8 @@ DEFUN (bgp_default_local_preference,
 	uint32_t local_pref;
 
 	local_pref = strtoul(argv[idx_number]->arg, NULL, 10);
+	if (bgp->default_local_pref == local_pref)
+		return CMD_SUCCESS;
 
 	bgp_default_local_preference_set(bgp, local_pref);
 	bgp_clear_star_soft_in(vty, bgp->name);
@@ -5052,6 +5088,9 @@ DEFUN (no_bgp_default_local_preference,
        "Configure default local preference value\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (bgp->default_local_pref == BGP_DEFAULT_LOCAL_PREF)
+		return CMD_SUCCESS;
+
 	bgp_default_local_preference_unset(bgp);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -5223,6 +5262,28 @@ static void bgp_may_stop_listening(struct bgp *bgp, struct vty *vty)
 	UNSET_FLAG(bgp->flags, BGP_FLAG_VRF_MAY_LISTEN);
 }
 
+static void bgp_listen_range_warn(struct vty *vty, const struct peer_group *group,
+				  const struct prefix *range)
+{
+	if (range->prefixlen || group->conf->password)
+		return;
+
+	vty_out(vty,
+		"%% Listen range %pFX of peer-group %s accepts connections from any address without a password\n",
+		range, group->name);
+}
+
+static void bgp_listen_range_warn_group(struct vty *vty, const struct peer_group *group)
+{
+	struct listnode *node;
+	struct prefix *range;
+	afi_t afi;
+
+	for (afi = AFI_IP; afi < AFI_MAX; afi++)
+		for (ALL_LIST_ELEMENTS_RO(group->listen_range[afi], node, range))
+			bgp_listen_range_warn(vty, group, range);
+}
+
 DEFUN (bgp_listen_range,
        bgp_listen_range_cmd,
        "bgp listen range <A.B.C.D/M|X:X::X:X/M> peer-group PGNAME",
@@ -5293,6 +5354,9 @@ DEFUN (bgp_listen_range,
 	bgp_need_listening(bgp, vty);
 
 	ret = peer_group_listen_range_add(group, &range);
+	if (!ret && !bgp_config_inprocess())
+		bgp_listen_range_warn(vty, group, &range);
+
 	return bgp_vty_return(vty, ret);
 }
 
@@ -5384,6 +5448,9 @@ DEFUN (bgp_disable_connected_route_check,
        "Disable checking if nexthop is connected on ebgp sessions\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK))
+		return CMD_SUCCESS;
+
 	SET_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -5398,6 +5465,9 @@ DEFUN (no_bgp_disable_connected_route_check,
        "Disable checking if nexthop is connected on ebgp sessions\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (!CHECK_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK))
+		return CMD_SUCCESS;
+
 	UNSET_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -6222,6 +6292,10 @@ DEFUN (no_neighbor_password,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	ret = peer_password_unset(peer);
+	if (!ret && peer->group && CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) &&
+	    !bgp_config_inprocess())
+		bgp_listen_range_warn_group(vty, peer->group);
+
 	return bgp_vty_return(vty, ret);
 }
 
@@ -9842,6 +9916,7 @@ DEFPY (neighbor_soo,
 	afi_t afi = bgp_node_afi(vty);
 	safi_t safi = bgp_node_safi(vty);
 	struct ecommunity *ecomm_soo;
+	int ret;
 
 	peer = peer_and_group_lookup_vty(vty, neighbor);
 	if (!peer)
@@ -9854,16 +9929,10 @@ DEFPY (neighbor_soo,
 	}
 	ecommunity_str(ecomm_soo);
 
-	if (!ecommunity_match(peer->soo[afi][safi], ecomm_soo)) {
-		ecommunity_free(&peer->soo[afi][safi]);
-		peer->soo[afi][safi] = ecomm_soo;
-		peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO);
-	} else {
-		ecommunity_free(&ecomm_soo);
-	}
+	ret = peer_soo_set(peer, afi, safi, ecomm_soo);
+	ecommunity_free(&ecomm_soo);
 
-	return bgp_vty_return(vty,
-			      peer_af_flag_set(peer, afi, safi, PEER_FLAG_SOO));
+	return bgp_vty_return(vty, ret);
 }
 
 DEFPY (no_neighbor_soo,
@@ -9883,10 +9952,7 @@ DEFPY (no_neighbor_soo,
 	if (!peer)
 		return CMD_WARNING_CONFIG_FAILED;
 
-	ecommunity_free(&peer->soo[afi][safi]);
-
-	return bgp_vty_return(
-		vty, peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO));
+	return bgp_vty_return(vty, peer_soo_unset(peer, afi, safi));
 }
 
 /* "neighbor allowas-in" */
@@ -10323,6 +10389,13 @@ DEFPY (no_neighbor_addpath_paths_limit,
 
 	peer->addpath_paths_limit[afi][safi].send = 0;
 
+	/* A tuple with zero Paths Limit is ignored by the receiver, so
+	 * re-sending the capability alone would not clear the old limit.
+	 * Withdraw the capability (clears all limits), and advertise it
+	 * again with the limits still configured for other AFI/SAFIs.
+	 */
+	bgp_capability_send(peer->connection, afi, safi, CAPABILITY_CODE_PATHS_LIMIT,
+			    CAPABILITY_ACTION_UNSET);
 	bgp_capability_send(peer->connection, afi, safi, CAPABILITY_CODE_PATHS_LIMIT,
 			    CAPABILITY_ACTION_SET);
 
@@ -12957,7 +13030,8 @@ static void print_bgp_vrfs(struct bgp *bgp, struct vty *vty, json_object *json,
 			if (bgp->maxpaths[afi][safi].maxpaths_ebgp != multipath_num)
 				json_object_int_add(json_addr, "ebgpMaximumPaths",
 						    bgp->maxpaths[afi][safi].maxpaths_ebgp);
-			if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+			if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+			    bgp->maxpaths[afi][safi].same_clusterlen) {
 				json_object_int_add(json_addr, "ibgpMaximumPaths",
 						    bgp->maxpaths[afi][safi].maxpaths_ibgp);
 				json_object_boolean_add(json_addr, "equalClusterLength",
@@ -13205,7 +13279,8 @@ static int show_bgp_vrfs_detail_common(struct vty *vty, struct bgp *bgp,
 					vty_out(vty, "   EBGP Maximumpaths %d\n",
 						bgp->maxpaths[afi][safi].maxpaths_ebgp);
 				}
-				if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+				if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+				    bgp->maxpaths[afi][safi].same_clusterlen) {
 					vty_out(vty, "   IBGP Maximumpaths %d\n",
 						bgp->maxpaths[afi][safi].maxpaths_ibgp);
 					if (bgp->maxpaths[afi][safi].same_clusterlen)
@@ -16166,9 +16241,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					json_addr, "defaultRouteMap",
 					p->default_rmap[afi][safi].name);
 
-			if (paf && PAF_SUBGRP(paf)
-			    && CHECK_FLAG(PAF_SUBGRP(paf)->sflags,
-					  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
 				json_object_boolean_true_add(json_addr,
 							     "defaultSent");
 			else
@@ -16482,9 +16555,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					p->default_rmap[afi][safi].map ? "*"
 								       : "",
 					p->default_rmap[afi][safi].name);
-			if (paf && PAF_SUBGRP(paf)
-			    && CHECK_FLAG(PAF_SUBGRP(paf)->sflags,
-					  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
 				vty_out(vty, " default sent\n");
 			else
 				vty_out(vty, " default not sent\n");
@@ -17273,31 +17344,24 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 		/* read timer */
 		time_t uptime;
-		struct tm tm;
 
 		uptime = monotime(NULL);
 		uptime -= p->readtime;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastRead",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->last_write;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastWrite",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->update_time;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpInUpdateElapsedTimeMsecs",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		/* Configured timer values. */
 		json_object_int_add(json_neigh,
@@ -22962,6 +23026,8 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty, " bgp bestpath compare-routerid\n");
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS))
 			vty_out(vty, " bgp bestpath use-imported-attributes\n");
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6))
+			vty_out(vty, " bgp bestpath prefer-mpls-over-srv6\n");
 
 		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) != SAVE_BGP_COMPARE_AIGP)
 			vty_out(vty, " %sbgp bestpath aigp\n",
@@ -24048,6 +24114,8 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath use-imported-attributes" commands */
 	install_element(BGP_NODE, &bgp_bestpath_use_imported_attrs_cmd);
+
+	install_element(BGP_NODE, &bgp_bestpath_prefer_mpls_over_srv6_cmd);
 
 	/* "bgp bestpath as-path confed" commands */
 	install_element(BGP_NODE, &bgp_bestpath_aspath_confed_cmd);
@@ -26259,7 +26327,8 @@ DEFUN (show_lcommunity_list_arg,
 
 /* "extcommunity-list" keyword help string.  */
 #define EXTCOMMUNITY_LIST_STR "Add a extended community list entry\n"
-#define EXTCOMMUNITY_VAL_STR  "Extended community attribute in 'rt aa:nn_or_IPaddr:nn' OR 'soo aa:nn_or_IPaddr:nn' format\n"
+#define EXTCOMMUNITY_VAL_STR                                                                      \
+	"Extended community: 'rt|soo ASN:NN', 'rt|soo A.B.C.D:NN', 'nt A.B.C.D:0' or 'color CO:NN'\n"
 
 DEFUN (extcommunity_list_standard,
        bgp_extcommunity_list_standard_cmd,

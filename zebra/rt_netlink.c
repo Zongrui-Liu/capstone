@@ -2962,6 +2962,42 @@ static int netlink_nexthop_msg_encode_end_b6_encaps(struct nlmsghdr *nlmsg,
 	return 1;
 }
 
+/*
+ * Encode a nexthop's resolved-via information (for FPM, not kernel)
+ */
+static bool encode_nh_resolved_via(struct nlmsghdr *n, size_t buflen,
+				   const struct nexthop *nh)
+{
+	if (nh->res_info == NULL)
+		goto done;
+
+	if (!nl_attr_put32(n, buflen, NHA_FPM_RESOLVED_VIA, nh->res_info->id))
+		return false;
+
+	if (nh->res_info->addr.ipa_type != IPADDR_NONE) {
+		if (!nl_attr_put8(n, buflen, NHA_FPM_RESOLVED_PREFIX_FAM,
+				  nh->res_info->addr.ipa_type))
+			return false;
+
+		if (IS_IPADDR_V4(&(nh->res_info->addr))) {
+			if (!nl_attr_put(n, buflen, NHA_FPM_RESOLVED_PREFIX,
+					 &(nh->res_info->addr.ipaddr_v4), IPV4_MAX_BYTELEN))
+				return false;
+		} else {
+			if (!nl_attr_put(n, buflen, NHA_FPM_RESOLVED_PREFIX,
+					 &(nh->res_info->addr.ipaddr_v6), IPV6_MAX_BYTELEN))
+				return false;
+		}
+
+		if (!nl_attr_put8(n, buflen, NHA_FPM_RESOLVED_PREFIX_LEN, nh->res_info->pfxlen))
+			return false;
+	}
+
+done:
+
+	return true;
+}
+
 /**
  * Next hop packet encoding helper function.
  *
@@ -3221,12 +3257,9 @@ ssize_t netlink_nexthop_msg_encode(uint16_t cmd,
 
 			/* FPM-specific nexthop-group attributes */
 			if (fpm) {
-				if (nh->res_info) {
-					if (!nl_attr_put32(&req->n, buflen,
-							   NHA_FPM_RESOLVED_VIA,
-							   nh->res_info->id))
-						return 0;
-				}
+				/* Resolved-via info, if present */
+				if (!encode_nh_resolved_via(&req->n, buflen, nh))
+					return 0;
 			}
 
 nexthop_done:
@@ -4356,20 +4389,21 @@ ssize_t netlink_macfdb_update_ctx(struct zebra_dplane_ctx *ctx, void *data,
 		else
 			vid_buf[0] = '\0';
 
-		zlog_debug(
-			"Tx %s family %s IF %s(%u)%s %sMAC %pEA dst %pIA nhg %u%s%s%s%s%s%s",
-			nl_msg_type_to_str(cmd), nl_family_to_str(AF_BRIDGE),
-			dplane_ctx_get_ifname(ctx), dplane_ctx_get_ifindex(ctx),
-			vid_buf, dplane_ctx_mac_is_sticky(ctx) ? "sticky " : "",
-			mac, &vtep_ip, nhg_id,
-			(update_flags & DPLANE_MAC_REMOTE) ? " rem" : "",
-			(update_flags & DPLANE_MAC_WAS_STATIC) ? " clr_sync"
-							       : "",
-			(update_flags & DPLANE_MAC_SET_STATIC) ? " static" : "",
-			(update_flags & DPLANE_MAC_SET_INACTIVE) ? " inactive"
-								 : "",
-			(update_flags & DPLANE_MAC_SELF_ONLY) ? " self_only" : "",
-			nfy ? " nfy" : "");
+		zlog_debug("Tx %s family %s IF %s(%u)%s %sMAC %pEA dst %pIA nhg %u%s%s%s%s%s%s seq %d",
+			   nl_msg_type_to_str(cmd), nl_family_to_str(AF_BRIDGE),
+			   dplane_ctx_get_ifname(ctx), dplane_ctx_get_ifindex(ctx), vid_buf,
+			   dplane_ctx_mac_is_sticky(ctx) ? "sticky " : "", mac, &vtep_ip, nhg_id,
+			   (update_flags & DPLANE_MAC_REMOTE) ? " rem" : "",
+			   (update_flags & DPLANE_MAC_WAS_STATIC) ? " clr_sync" : "",
+			   (update_flags & DPLANE_MAC_SET_STATIC) ? " static" : "",
+			   (update_flags & DPLANE_MAC_SET_INACTIVE) ? " inactive" : "",
+			   (update_flags & DPLANE_MAC_SELF_ONLY) ? " self_only" : "",
+			   nfy ? " nfy" : "",
+			   /* netlink_batch_add_msg() stamps this seq on the
+			    * message, so a kernel error for it can be matched
+			    * to this line (the kernel text carries no MAC).
+			    */
+			   dplane_ctx_get_ns(ctx)->seq);
 	}
 
 	total = netlink_neigh_update_msg_encode(

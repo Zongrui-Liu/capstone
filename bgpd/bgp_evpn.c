@@ -90,6 +90,7 @@ static void bgp_evpn_remote_ip_hash_link_nexthop(struct hash_bucket *bucket,
 						 void *args);
 static void bgp_evpn_remote_ip_hash_unlink_nexthop(struct hash_bucket *bucket,
 						   void *args);
+static bool bgp_evpn_pip_ip_usable(struct bgp *bgp_vrf, const struct ipaddr *vtep_ip);
 static struct ipaddr zero_vtep_ip = {
 	.ipa_type = IPADDR_V4,
 	.ip = {
@@ -941,7 +942,7 @@ static void bgp_evpn_get_rmac_nexthop(struct bgpevpn *vpn,
 {
 	struct bgp *bgp_vrf = vpn->bgp_vrf;
 
-	memset(&attr->rmac, 0, sizeof(struct ethaddr));
+	bgp_attr_set_rmac(attr, &(struct ethaddr){ 0 });
 	if (!bgp_vrf)
 		return;
 
@@ -955,16 +956,14 @@ static void bgp_evpn_get_rmac_nexthop(struct bgpevpn *vpn,
 	 * Otherwise, for all host MAC-IP route's
 	 * copy anycast RMAC.
 	 */
-	if (CHECK_FLAG(flags, BGP_EVPN_MACIP_TYPE_SVI_IP)
-	    && bgp_vrf->evpn_info->advertise_pip &&
-	    bgp_vrf->evpn_info->is_anycast_mac) {
-		/* copy sys rmac */
-		memcpy(&attr->rmac, &bgp_vrf->evpn_info->pip_rmac,
-		       ETH_ALEN);
-		attr->nexthop = bgp_vrf->evpn_info->pip_ip.ipaddr_v4;
-		attr->mp_nexthop_global_in = bgp_vrf->evpn_info->pip_ip.ipaddr_v4;
+	if (CHECK_FLAG(flags, BGP_EVPN_MACIP_TYPE_SVI_IP) && bgp_vrf->evpn_info->advertise_pip &&
+	    bgp_vrf->evpn_info->is_anycast_mac &&
+	    bgp_evpn_pip_ip_usable(bgp_vrf, &vpn->originator_ip)) {
+		/* copy sys rmac and the system IP of the VTEP-IP family */
+		bgp_attr_set_rmac(attr, &bgp_vrf->evpn_info->pip_rmac);
+		bgp_evpn_vtep_ip_to_attr_nh(&bgp_vrf->evpn_info->pip_ip, attr);
 	} else
-		memcpy(&attr->rmac, &bgp_vrf->rmac, ETH_ALEN);
+		bgp_attr_set_rmac(attr, &bgp_vrf->rmac);
 }
 
 /*
@@ -1204,10 +1203,10 @@ struct bgp_dest *bgp_evpn_vni_node_lookup(const struct bgpevpn *vpn,
 /*
  * Add (update) or delete MACIP from zebra.
  */
-static enum zclient_send_status bgp_zebra_send_remote_macip(
-	struct bgp *bgp, struct bgpevpn *vpn, const struct prefix_evpn *p,
-	const struct ethaddr *mac, struct ipaddr *remote_vtep_ip, int add,
-	uint8_t flags, uint32_t seq, esi_t *esi)
+static enum zclient_send_status
+bgp_zebra_send_remote_macip(struct bgp *bgp, struct bgpevpn *vpn, const struct prefix_evpn *p,
+			    const struct ethaddr *mac, struct ipaddr *remote_vtep_ip, int add,
+			    uint8_t flags, uint32_t seq, const esi_t *esi)
 {
 	struct stream *s;
 	uint16_t ipa_len;
@@ -1382,8 +1381,8 @@ static void build_evpn_type5_route_extcomm(struct bgp *bgp_vrf, struct attr *att
 		ecommunity_append_val_unchecked(ecom, &fq_rt->ecom_val);
 
 	/* add the router mac extended community */
-	if (!is_zero_mac(&attr->rmac)) {
-		encode_rmac_extcomm(&eval_tmp, &attr->rmac);
+	if (!is_zero_mac(bgp_attr_get_rmac(attr))) {
+		encode_rmac_extcomm(&eval_tmp, bgp_attr_get_rmac(attr));
 		ecommunity_add_val(ecom, &eval_tmp, true, true);
 	}
 
@@ -1441,7 +1440,7 @@ static void build_evpn_route_extcomm(struct bgpevpn *vpn, struct attr *attr, int
 	}
 
 	/* Add MAC mobility (sticky) if needed. */
-	if (CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_STICKY)) {
+	if (CHECK_FLAG(bgp_attr_get_evpn_flags(attr), ATTR_EVPN_FLAG_STICKY)) {
 		seqnum = 0;
 		encode_mac_mobility_extcomm(1, seqnum, &eval_tmp);
 		ecommunity_append_val_unchecked(ecom, &eval_tmp);
@@ -1449,20 +1448,22 @@ static void build_evpn_route_extcomm(struct bgpevpn *vpn, struct attr *attr, int
 
 	/* Add RMAC, if told to. */
 	if (add_l3_ecomm) {
-		encode_rmac_extcomm(&eval_tmp, &attr->rmac);
+		encode_rmac_extcomm(&eval_tmp, bgp_attr_get_rmac(attr));
 		ecommunity_add_val(ecom, &eval_tmp, true, true);
 	}
 
 	/* Add default gateway, if needed. */
-	if (CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW)) {
+	if (CHECK_FLAG(bgp_attr_get_evpn_flags(attr), ATTR_EVPN_FLAG_DEFAULT_GW)) {
 		encode_default_gw_extcomm(&eval_tmp);
 		ecommunity_append_val_unchecked(ecom, &eval_tmp);
 	}
 
-	proxy = !!(attr->es_flags & ATTR_ES_PROXY_ADVERT);
-	if (CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_ROUTER) || proxy) {
+	proxy = !!(bgp_attr_get_es_flags(attr) & ATTR_ES_PROXY_ADVERT);
+	if (CHECK_FLAG(bgp_attr_get_evpn_flags(attr), ATTR_EVPN_FLAG_ROUTER) || proxy) {
 		encode_na_flag_extcomm(&eval_tmp,
-				       CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_ROUTER), proxy);
+				       CHECK_FLAG(bgp_attr_get_evpn_flags(attr),
+						  ATTR_EVPN_FLAG_ROUTER),
+				       proxy);
 		ecommunity_append_val_unchecked(ecom, &eval_tmp);
 	}
 
@@ -1492,8 +1493,9 @@ static void add_mac_mobility_to_attr(uint32_t seq_num, struct attr *attr)
 	struct ecommunity *ecomm = bgp_attr_get_ecommunity(attr);
 
 	/* MM carries the sticky flag and the seq in one community (RFC 7432 7.7) */
-	encode_mac_mobility_extcomm(!!CHECK_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_STICKY), seq_num,
-				    &eval);
+	encode_mac_mobility_extcomm(!!CHECK_FLAG(bgp_attr_get_evpn_flags(attr),
+						 ATTR_EVPN_FLAG_STICKY),
+				    seq_num, &eval);
 
 	/* Find current MM ecommunity */
 	ecom_val_ptr = NULL;
@@ -1549,18 +1551,16 @@ enum zclient_send_status evpn_zebra_install(struct bgp *bgp, struct bgpevpn *vpn
 		flags = 0;
 
 		if (pi->sub_type == BGP_ROUTE_IMPORTED) {
-			if (CHECK_FLAG(pi->attr->evpn_flags,
-				       ATTR_EVPN_FLAG_STICKY))
+			if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr), ATTR_EVPN_FLAG_STICKY))
 				SET_FLAG(flags, ZEBRA_MACIP_TYPE_STICKY);
-			if (CHECK_FLAG(pi->attr->evpn_flags,
+			if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr),
 				       ATTR_EVPN_FLAG_DEFAULT_GW))
 				SET_FLAG(flags, ZEBRA_MACIP_TYPE_GW);
 			if (is_evpn_prefix_ipaddr_v6(p) &&
-			    CHECK_FLAG(pi->attr->evpn_flags,
-				       ATTR_EVPN_FLAG_ROUTER))
+			    CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr), ATTR_EVPN_FLAG_ROUTER))
 				SET_FLAG(flags, ZEBRA_MACIP_TYPE_ROUTER_FLAG);
 
-			seq = mac_mobility_seqnum(pi->attr);
+			seq = bgp_attr_get_mm_seqnum(pi->attr);
 			/* If local ES notify zebra that this is a sync path.
 			 * ES is non-local while in LACP Bypass.
 			 */
@@ -1592,13 +1592,15 @@ enum zclient_send_status evpn_zebra_install(struct bgp *bgp, struct bgpevpn *vpn
 				 * router entry
 				 */
 				if (is_evpn_prefix_ipaddr_v6(p) &&
-				    CHECK_FLAG(pi->attr->es_flags, ATTR_ES_PEER_ROUTER))
+				    CHECK_FLAG(bgp_attr_get_es_flags(pi->attr),
+					       ATTR_ES_PEER_ROUTER))
 					SET_FLAG(flags, ZEBRA_MACIP_TYPE_ROUTER_FLAG);
 
-				if (!CHECK_FLAG(pi->attr->es_flags, ATTR_ES_PEER_ACTIVE))
+				if (!CHECK_FLAG(bgp_attr_get_es_flags(pi->attr),
+						ATTR_ES_PEER_ACTIVE))
 					SET_FLAG(flags, ZEBRA_MACIP_TYPE_PROXY_ADVERT);
 			} else
-				seq = mac_mobility_seqnum(pi->attr);
+				seq = bgp_attr_get_mm_seqnum(pi->attr);
 		}
 
 		uint8_t nhfamily = NEXTHOP_FAMILY(pi->attr->mp_nexthop_len);
@@ -1711,10 +1713,9 @@ static void evpn_delete_old_local_route(struct bgp *bgp, struct bgpevpn *vpn,
 			(struct prefix_evpn *)bgp_dest_get_prefix(dest);
 
 		zlog_debug("local path deleted %pFX es %s; new-path-es %s", evp,
-			   esi_to_str(&old_local->attr->esi, esi_buf,
-				      sizeof(esi_buf)),
-			   new_select ? esi_to_str(&new_select->attr->esi,
-						   esi_buf2, sizeof(esi_buf2))
+			   esi_to_str(bgp_attr_get_esi(old_local->attr), esi_buf, sizeof(esi_buf)),
+			   new_select ? esi_to_str(bgp_attr_get_esi(new_select->attr), esi_buf2,
+						   sizeof(esi_buf2))
 				      : "");
 	}
 
@@ -2075,10 +2076,11 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 
 	if (bgp_debug_zebra(NULL))
 		zlog_debug("VRF %s type-5 route evp %pFX RMAC %pEA nexthop %pI4 mp_nexthop %pI6 orig vtep %pIA",
-			   vrf_id_to_name(bgp_vrf->vrf_id), evp, &attr.rmac, &attr.nexthop,
-			   &attr.mp_nexthop_global, &bgp_vrf->originator_ip);
+			   vrf_id_to_name(bgp_vrf->vrf_id), evp, bgp_attr_get_rmac(&attr),
+			   &attr.nexthop, &attr.mp_nexthop_global, &bgp_vrf->originator_ip);
 
-	frrtrace(4, frr_bgp, evpn_advertise_type5, bgp_vrf->vrf_id, evp, &attr.rmac, &vtep_ip);
+	frrtrace(4, frr_bgp, evpn_advertise_type5, bgp_vrf->vrf_id, evp, bgp_attr_get_rmac(&attr),
+		 &vtep_ip);
 
 	if (src_safi == SAFI_MPLS_VPN) {
 		/* Set tnl_type to BGP_ENCAP_TYPE_RESERVED for VPN routes so
@@ -2136,22 +2138,20 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 	/* uninten temporary */
 	if (!src_attr)
 		aspath_unintern(&attr.aspath);
-	else
-		bgp_attr_extra_discard(&attr);
+	bgp_attr_extra_discard(&attr);
 
 	return 0;
 }
 
-static void bgp_evpn_get_sync_info(struct bgp *bgp, esi_t *esi,
-				   struct bgp_dest *dest, uint32_t loc_seq,
-				   uint32_t *max_sync_seq, bool *active_on_peer,
+static void bgp_evpn_get_sync_info(struct bgp *bgp, const esi_t *esi, struct bgp_dest *dest,
+				   uint32_t loc_seq, uint32_t *max_sync_seq, bool *active_on_peer,
 				   bool *peer_router, bool *proxy_from_peer,
 				   const struct ethaddr *mac)
 {
 	struct bgp_path_info *tmp_pi;
 	struct bgp_path_info *second_best_path = NULL;
 	uint32_t tmp_mm_seq = 0;
-	esi_t *tmp_esi;
+	const esi_t *tmp_esi;
 	int paths_eq;
 	struct ethaddr *tmp_mac;
 	bool mac_cmp = false;
@@ -2191,19 +2191,17 @@ static void bgp_evpn_get_sync_info(struct bgp *bgp, esi_t *esi,
 	 * it is a sync path
 	 */
 	if (!memcmp(esi, tmp_esi, sizeof(esi_t))) {
-		tmp_mm_seq = mac_mobility_seqnum(second_best_path->attr);
+		tmp_mm_seq = bgp_attr_get_mm_seqnum(second_best_path->attr);
 		if (tmp_mm_seq < loc_seq)
 			return;
 
 		/* we have a non-proxy path from the ES peer.  */
-		if (second_best_path->attr->es_flags &
-					ATTR_ES_PROXY_ADVERT) {
+		if (bgp_attr_get_es_flags(second_best_path->attr) & ATTR_ES_PROXY_ADVERT)
 			*proxy_from_peer = true;
-		} else {
+		else
 			*active_on_peer = true;
-		}
 
-		if (CHECK_FLAG(second_best_path->attr->evpn_flags,
+		if (CHECK_FLAG(bgp_attr_get_evpn_flags(second_best_path->attr),
 			       ATTR_EVPN_FLAG_ROUTER))
 			*peer_router = true;
 
@@ -2226,7 +2224,8 @@ static void update_evpn_route_entry_sync_info(struct bgp *bgp,
 					      uint32_t loc_seq, bool setup_sync,
 					      const struct ethaddr *mac)
 {
-	esi_t *esi;
+	const esi_t *esi;
+	uint8_t es_flags;
 	struct prefix_evpn *evp =
 		(struct prefix_evpn *)bgp_dest_get_prefix(dest);
 
@@ -2245,46 +2244,48 @@ static void update_evpn_route_entry_sync_info(struct bgp *bgp,
 					       &max_sync_seq, &active_on_peer,
 					       &peer_router, &proxy_from_peer,
 					       mac);
-			attr->mm_sync_seqnum = max_sync_seq;
+			bgp_attr_set_mm_sync_seqnum(attr, max_sync_seq);
+			es_flags = bgp_attr_get_es_flags(attr);
 			if (active_on_peer)
-				SET_FLAG(attr->es_flags, ATTR_ES_PEER_ACTIVE);
+				SET_FLAG(es_flags, ATTR_ES_PEER_ACTIVE);
 			else
-				UNSET_FLAG(attr->es_flags, ATTR_ES_PEER_ACTIVE);
+				UNSET_FLAG(es_flags, ATTR_ES_PEER_ACTIVE);
 			if (proxy_from_peer)
-				SET_FLAG(attr->es_flags, ATTR_ES_PEER_PROXY);
+				SET_FLAG(es_flags, ATTR_ES_PEER_PROXY);
 			else
-				UNSET_FLAG(attr->es_flags, ATTR_ES_PEER_PROXY);
+				UNSET_FLAG(es_flags, ATTR_ES_PEER_PROXY);
 			if (peer_router)
-				SET_FLAG(attr->es_flags, ATTR_ES_PEER_ROUTER);
+				SET_FLAG(es_flags, ATTR_ES_PEER_ROUTER);
 			else
-				UNSET_FLAG(attr->es_flags, ATTR_ES_PEER_ROUTER);
+				UNSET_FLAG(es_flags, ATTR_ES_PEER_ROUTER);
+			bgp_attr_set_es_flags(attr, es_flags);
 
 			if (BGP_DEBUG(evpn_mh, EVPN_MH_RT)) {
 				char esi_buf[ESI_STR_LEN];
 
-				zlog_debug("setup sync info for %pFX es %s max_seq %d %s%s%s",
-					   evp,
-					   esi_to_str(esi, esi_buf,
-						      sizeof(esi_buf)),
-					   max_sync_seq,
-					   CHECK_FLAG(attr->es_flags,
+				zlog_debug("setup sync info for %pFX es %s max_seq %d %s%s%s", evp,
+					   esi_to_str(esi, esi_buf, sizeof(esi_buf)), max_sync_seq,
+					   CHECK_FLAG(bgp_attr_get_es_flags(attr),
 						      ATTR_ES_PEER_ACTIVE)
 						   ? "peer-active "
 						   : "",
-					   CHECK_FLAG(attr->es_flags,
+					   CHECK_FLAG(bgp_attr_get_es_flags(attr),
 						      ATTR_ES_PEER_PROXY)
 						   ? "peer-proxy "
 						   : "",
-					   CHECK_FLAG(attr->es_flags,
+					   CHECK_FLAG(bgp_attr_get_es_flags(attr),
 						      ATTR_ES_PEER_ROUTER)
 						   ? "peer-router "
 						   : "");
 			}
 		}
 	} else {
-		attr->mm_sync_seqnum = 0;
-		UNSET_FLAG(attr->es_flags, ATTR_ES_PEER_ACTIVE);
-		UNSET_FLAG(attr->es_flags, ATTR_ES_PEER_PROXY);
+		es_flags = bgp_attr_get_es_flags(attr);
+
+		bgp_attr_set_mm_sync_seqnum(attr, 0);
+		UNSET_FLAG(es_flags, ATTR_ES_PEER_ACTIVE);
+		UNSET_FLAG(es_flags, ATTR_ES_PEER_PROXY);
+		bgp_attr_set_es_flags(attr, es_flags);
 	}
 }
 
@@ -2306,7 +2307,7 @@ static inline bool bgp_evpn_is_macip_with_l3vni(struct bgpevpn *vpn, const struc
  * as well along with checking for mac-ip with l3vni.
  */
 static inline bool bgp_evpn_route_add_l3_attrs_ok(struct bgpevpn *vpn, const struct prefix_evpn *p,
-						  esi_t *esi)
+						  const esi_t *esi)
 {
 	return bgp_evpn_is_macip_with_l3vni(vpn, p) && bgp_evpn_es_add_l3_attrs_ok(esi);
 }
@@ -2360,7 +2361,7 @@ static int update_evpn_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 		bgp_attr_dup_into(&local_attr, attr);
 
 		/* Extract MAC mobility sequence number, if any. */
-		local_attr.mm_seqnum = bgp_attr_mac_mobility_seqnum(&local_attr);
+		bgp_attr_set_mm_seqnum(&local_attr, bgp_attr_mac_mobility_seqnum(&local_attr));
 
 		/* Add (or update) attribute to hash. */
 		attr_new = bgp_attr_intern(&local_attr);
@@ -2451,8 +2452,8 @@ static int update_evpn_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 					       BGP_PATH_ATTR_CHANGED);
 
 			/* Extract MAC mobility sequence number, if any. */
-			local_attr.mm_seqnum =
-				bgp_attr_mac_mobility_seqnum(&local_attr);
+			bgp_attr_set_mm_seqnum(&local_attr,
+					       bgp_attr_mac_mobility_seqnum(&local_attr));
 
 			attr_new = bgp_attr_intern(&local_attr);
 
@@ -2563,29 +2564,36 @@ static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn,
 	bool old_is_sync = false;
 	bool mac_only = false;
 	struct ecommunity *macvrf_soo = NULL;
+	uint8_t evpn_flags;
+	uint8_t es_flags;
 
 	memset(&attr, 0, sizeof(attr));
 
 	/* Build path-attribute for this route. */
 	bgp_attr_default_set(&attr, bgp, BGP_ORIGIN_IGP);
 	bgp_evpn_vtep_ip_to_attr_nh(&vpn->originator_ip, &attr);
+
+	evpn_flags = bgp_attr_get_evpn_flags(&attr);
+	es_flags = bgp_attr_get_es_flags(&attr);
 	if (CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_STICKY))
-		SET_FLAG(attr.evpn_flags, ATTR_EVPN_FLAG_STICKY);
+		SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_STICKY);
 	if (CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_GW))
-		SET_FLAG(attr.evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
+		SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
 	if (CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_ROUTER_FLAG))
-		SET_FLAG(attr.evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+		SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+	bgp_attr_set_evpn_flags(&attr, evpn_flags);
 	if (CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_PROXY_ADVERT))
-		SET_FLAG(attr.es_flags, ATTR_ES_PROXY_ADVERT);
+		SET_FLAG(es_flags, ATTR_ES_PROXY_ADVERT);
 
 	if (esi && bgp_evpn_is_esi_valid(esi)) {
-		memcpy(&attr.esi, esi, sizeof(esi_t));
+		bgp_attr_set_esi(&attr, esi);
 		/* ES should not be marked local if ESI is in bypass */
 		if (bgp_evpn_is_esi_local_and_non_bypass(esi))
-			SET_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL);
+			SET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
 		else
-			UNSET_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL);
+			UNSET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
 	}
+	bgp_attr_set_es_flags(&attr, es_flags);
 
 	/* PMSI is only needed for type-3 routes */
 	if (p->prefix.route_type == BGP_EVPN_IMET_ROUTE) {
@@ -2613,13 +2621,10 @@ static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn,
 	if (bgp_debug_zebra(NULL)) {
 		char buf3[ESI_STR_LEN];
 
-		zlog_debug(
-			"VRF %s vni %u type-%u route evp %pFX RMAC %pEA nexthop %pIA esi %s",
-			vpn->bgp_vrf ? vrf_id_to_name(vpn->bgp_vrf->vrf_id)
-				     : "None",
-			vpn->vni, p->prefix.route_type, p, &attr.rmac,
-			&vpn->originator_ip,
-			esi_to_str(esi, buf3, sizeof(buf3)));
+		zlog_debug("VRF %s vni %u type-%u route evp %pFX RMAC %pEA nexthop %pIA esi %s",
+			   vpn->bgp_vrf ? vrf_id_to_name(vpn->bgp_vrf->vrf_id) : "None", vpn->vni,
+			   p->prefix.route_type, p, bgp_attr_get_rmac(&attr), &vpn->originator_ip,
+			   esi_to_str(esi, buf3, sizeof(buf3)));
 	}
 
 	vni2label(vpn->vni, &(attr.label));
@@ -2629,8 +2634,9 @@ static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn,
 	 * we're advertising L3VNI with these routes.
 	 */
 	add_l3_attrs = bgp_evpn_route_add_l3_attrs_ok(vpn, p,
-						      CHECK_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL)
-							      ? &attr.esi
+						      CHECK_FLAG(bgp_attr_get_es_flags(&attr),
+								 ATTR_ES_IS_LOCAL)
+							      ? bgp_attr_get_esi(&attr)
 							      : NULL);
 
 	if (bgp->evpn_info)
@@ -2879,6 +2885,8 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 	int route_change;
 	bool old_is_sync = false;
 	struct ecommunity *macvrf_soo = NULL;
+	uint8_t es_flags;
+	uint8_t evpn_flags;
 
 	if (CHECK_FLAG(local_pi->flags, BGP_PATH_REMOVED))
 		return;
@@ -2906,22 +2914,25 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 	 */
 	bgp_attr_default_set(&attr, bgp, BGP_ORIGIN_IGP);
 	bgp_evpn_vtep_ip_to_attr_nh(&vpn->originator_ip, &attr);
-	attr.evpn_flags = local_pi->attr->evpn_flags;
-	attr.es_flags = local_pi->attr->es_flags;
-	if (CHECK_FLAG(local_pi->attr->evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW)) {
-		SET_FLAG(attr.evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
+	es_flags = bgp_attr_get_es_flags(local_pi->attr);
+	evpn_flags = bgp_attr_get_evpn_flags(local_pi->attr);
+
+	if (CHECK_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW)) {
+		SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
 		if (is_evpn_prefix_ipaddr_v6(&evp))
-			SET_FLAG(attr.evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+			SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_ROUTER);
 	}
-	memcpy(&attr.esi, &local_pi->attr->esi, sizeof(esi_t));
+	bgp_attr_set_evpn_flags(&attr, evpn_flags);
+	bgp_attr_set_esi(&attr, bgp_attr_get_esi(local_pi->attr));
 	/*
 	 * We are evaluating a change in local/non-local status.
 	 * The es_flags need to align with the local ES status
 	 */
-	if (bgp_evpn_is_esi_local_and_non_bypass(&attr.esi))
-		SET_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL);
+	if (bgp_evpn_is_esi_local_and_non_bypass(bgp_attr_get_esi(&attr)))
+		SET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
 	else
-		UNSET_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL);
+		UNSET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
+	bgp_attr_set_es_flags(&attr, es_flags);
 
 	bgp_evpn_get_rmac_nexthop(vpn, &evp, &attr, local_pi->extra->evpn->af_flags);
 	vni2label(vpn->vni, &(attr.label));
@@ -2929,8 +2940,9 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 	 * using L3 VNI for type-2 routes also.
 	 */
 	add_l3_attrs = bgp_evpn_route_add_l3_attrs_ok(vpn, &evp,
-						      CHECK_FLAG(attr.es_flags, ATTR_ES_IS_LOCAL)
-							      ? &attr.esi
+						      CHECK_FLAG(bgp_attr_get_es_flags(&attr),
+								 ATTR_ES_IS_LOCAL)
+							      ? bgp_attr_get_esi(&attr)
 							      : NULL);
 
 	if (bgp->evpn_info)
@@ -2938,18 +2950,16 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 
 	/* Set up extended community. */
 	build_evpn_route_extcomm(vpn, &attr, add_l3_attrs, macvrf_soo);
-	seq = mac_mobility_seqnum(local_pi->attr);
+	seq = bgp_attr_get_mm_seqnum(local_pi->attr);
 
 	if (bgp_debug_zebra(NULL)) {
 		char buf3[ESI_STR_LEN];
 
-		zlog_debug(
-			"VRF %s vni %u evp %pFX RMAC %pEA nexthop %pI4 esi %s esf 0x%x from %s",
-			vpn->bgp_vrf ? vrf_id_to_name(vpn->bgp_vrf->vrf_id)
-				     : " ",
-			vpn->vni, &evp, &attr.rmac, &attr.mp_nexthop_global_in,
-			esi_to_str(&attr.esi, buf3, sizeof(buf3)),
-			attr.es_flags, caller);
+		zlog_debug("VRF %s vni %u evp %pFX RMAC %pEA nexthop %pI4 esi %s esf 0x%x from %s",
+			   vpn->bgp_vrf ? vrf_id_to_name(vpn->bgp_vrf->vrf_id) : " ", vpn->vni,
+			   &evp, bgp_attr_get_rmac(&attr), &attr.mp_nexthop_global_in,
+			   esi_to_str(bgp_attr_get_esi(&attr), buf3, sizeof(buf3)),
+			   bgp_attr_get_es_flags(&attr), caller);
 	}
 
 	/* Update the route entry. */
@@ -3012,11 +3022,10 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 		global_dest = bgp_evpn_global_node_get(
 			bgp->rib[afi][safi], afi, safi, &evp, &vpn->prd, NULL);
 		assert(global_dest);
-		update_evpn_route_entry(
-			bgp, vpn, afi, safi, global_dest, attr_new,
-			NULL /* mac */, NULL /* ip */, 0, &global_pi, 0,
-			mac_mobility_seqnum(attr_new), false /* setup_sync */,
-			NULL /* old_is_sync */);
+		update_evpn_route_entry(bgp, vpn, afi, safi, global_dest, attr_new, NULL /* mac */,
+					NULL /* ip */, 0, &global_pi, 0,
+					bgp_attr_get_mm_seqnum(attr_new), false /* setup_sync */,
+					NULL /* old_is_sync */);
 
 		/* Schedule for processing and unlock node. */
 		bgp_process(bgp, global_dest, global_pi, afi, safi);
@@ -3025,6 +3034,7 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 
 	/* Unintern temporary. */
 	aspath_unintern(&attr.aspath);
+	bgp_attr_extra_discard(&attr);
 }
 
 static void update_type2_route(struct bgp *bgp, struct bgpevpn *vpn,
@@ -3418,6 +3428,8 @@ bgp_create_evpn_bgp_path_info(struct bgp_path_info *parent_pi,
 	if (BGP_PATH_INFO_NUM_LABELS(parent_pi))
 		pi->extra->labels = bgp_labels_intern(parent_pi->extra->labels);
 
+	bgp_path_info_extra_propagate(pi, parent_pi);
+
 	bgp_path_info_add(dest, pi);
 
 	return pi;
@@ -3486,6 +3498,7 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
 	char buf1[INET6_ADDRSTRLEN];
 	struct bgp_route_evpn *bre;
 	struct ecommunity *ecom;
+	uint8_t es_flags;
 
 	memset(pp, 0, sizeof(struct prefix));
 	ip_prefix_from_evpn_prefix(evp, pp);
@@ -3552,12 +3565,15 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
 		}
 	}
 
-	bgp_evpn_es_vrf_use_nhg(bgp_vrf, &parent_pi->attr->esi, &use_l3nhg,
+	es_flags = bgp_attr_get_es_flags(&attr);
+
+	bgp_evpn_es_vrf_use_nhg(bgp_vrf, bgp_attr_get_esi(parent_pi->attr), &use_l3nhg,
 				&is_l3nhg_active, NULL);
 	if (use_l3nhg)
-		SET_FLAG(attr.es_flags, ATTR_ES_L3_NHG_USE);
+		SET_FLAG(es_flags, ATTR_ES_L3_NHG_USE);
 	if (is_l3nhg_active)
-		SET_FLAG(attr.es_flags, ATTR_ES_L3_NHG_ACTIVE);
+		SET_FLAG(es_flags, ATTR_ES_L3_NHG_ACTIVE);
+	bgp_attr_set_es_flags(&attr, es_flags);
 
 	ecom = ecommunity_filter(bgp_attr_get_ecommunity(&attr), bgp_evpn_filter_ecommunity, NULL);
 	bgp_attr_set_ecommunity(&attr, ecom);
@@ -3573,7 +3589,8 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
 		pi = bgp_create_evpn_bgp_path_info(parent_pi, dest, &attr);
 		new_pi = true;
 	} else {
-		if (!CHECK_FLAG(pi->flags, BGP_PATH_REMOVED) && attrhash_cmp(pi->attr, &attr)) {
+		if (!CHECK_FLAG(pi->flags, BGP_PATH_REMOVED) && attrhash_cmp(pi->attr, &attr) &&
+		    bgp_path_info_extra_same(pi, parent_pi)) {
 			bgp_dest_unlock_node(dest);
 			bgp_attr_extra_discard(&attr);
 			return 0;
@@ -3605,6 +3622,7 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
 		bgp_attr_unintern(&pi->attr);
 		pi->attr = attr_new;
 		pi->uptime = monotime(NULL);
+		bgp_path_info_extra_propagate(pi, parent_pi);
 	}
 
 	bgp_dest_set_defer_flag(dest, false);
@@ -3747,16 +3765,18 @@ static int install_evpn_route_entry_in_vni_common(
 		/* If ESI is different or if its type has changed we
 		 * need to reinstall the path in zebra
 		 */
-		if ((old_local_es != new_local_es)
-		    || memcmp(&pi->attr->esi, &attr_new->esi,
-			      sizeof(attr_new->esi))) {
-
+		if ((old_local_es != new_local_es) ||
+		    memcmp(bgp_attr_get_esi(pi->attr), bgp_attr_get_esi(attr_new), sizeof(esi_t))) {
 			if (BGP_DEBUG(evpn_mh, EVPN_MH_RT))
 				zlog_debug("VNI %d path %pFX chg to %s es",
 					   vpn->vni, &pi->net->rn->p,
 					   new_local_es ? "local" : "non-local");
 			bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 		}
+		/* IMET PMSI changes update the remote VTEP flood mode in zebra. */
+		if (p->prefix.route_type == BGP_EVPN_IMET_ROUTE &&
+		    bgp_attr_get_pmsi_tnl_type(pi->attr) != bgp_attr_get_pmsi_tnl_type(attr_new))
+			bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 
 		/* Unintern existing, set to new. */
 		bgp_attr_unintern(&pi->attr);
@@ -4006,8 +4026,14 @@ int uninstall_evpn_route_entry_in_vrf(struct bgp *bgp_vrf, const struct prefix_e
 	bgp_aggregate_decrement(bgp_vrf, bgp_dest_get_prefix(dest), pi, afi,
 				safi);
 
-	/* Force deletion */
-	SET_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR);
+	/*
+	 * Force a zebra reinstall only when this path is the selected path
+	 * or a multipath member. Those are the paths zebra installed.
+	 * Withdrawing any other import still runs best-path selection, but
+	 * must not bump the version and reinstall an unchanged best path.
+	 */
+	if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED) || CHECK_FLAG(pi->flags, BGP_PATH_MULTIPATH))
+		SET_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR);
 
 	/* Mark entry for deletion */
 	bgp_path_info_mark_for_delete(dest, pi);
@@ -4291,7 +4317,7 @@ static int bgp_evpn_route_rmac_self_check(struct bgp *bgp_vrf,
 	 * SVI comes up with MAC and stored in hash, triggers
 	 * bgp_mac_rescan_all_evpn_tables.
 	 */
-	if (memcmp(&bgp_vrf->rmac, &pi->attr->rmac, ETH_ALEN) == 0) {
+	if (memcmp(&bgp_vrf->rmac, bgp_attr_get_rmac(pi->attr), ETH_ALEN) == 0) {
 		/* Only do expensive string formatting if debug or trace is enabled. */
 		if (bgp_debug_update(pi->peer, NULL, NULL, 1) ||
 		    frrtrace_enabled(frr_bgp, upd_prefix_denied_due_to_self_mac)) {
@@ -4323,7 +4349,7 @@ static int bgp_evpn_route_rmac_self_check(struct bgp *bgp_vrf,
 bool bgp_evpn_skip_vrf_import_of_local_es(struct bgp *bgp_vrf, const struct prefix_evpn *evp,
 					  struct bgp_path_info *pi, int install)
 {
-	esi_t *esi;
+	const esi_t *esi;
 
 	if (evp->prefix.route_type == BGP_EVPN_MAC_IP_ROUTE) {
 		esi = bgp_evpn_attr_get_esi(pi->attr);
@@ -4847,7 +4873,7 @@ static int install_uninstall_type5_route_in_vpn_rib(struct bgp *bgp, struct pref
 				 NULL);
 	bgp_attr_set_ecommunity(&attr, ecom);
 	attr.encap_tunneltype = BGP_ENCAP_TYPE_RESERVED;
-	memset(&attr.rmac, 0, sizeof(attr.rmac));
+	bgp_attr_set_rmac(&attr, &(struct ethaddr){ 0 });
 
 	if (!vpn_pi) {
 		attr_new = bgp_attr_intern(&attr);
@@ -5233,11 +5259,10 @@ static void update_advertise_vni_route(struct bgp *bgp, struct bgpevpn *vpn,
 
 	if (evp->prefix.route_type == BGP_EVPN_MAC_IP_ROUTE) {
 		/* Type-2 route */
-		update_evpn_route_entry(
-			bgp, vpn, afi, safi, global_dest, attr, NULL /* mac */,
-			NULL /* ip */, 1, &global_pi, 0,
-			mac_mobility_seqnum(attr), false /* setup_sync */,
-			NULL /* old_is_sync */);
+		update_evpn_route_entry(bgp, vpn, afi, safi, global_dest, attr, NULL /* mac */,
+					NULL /* ip */, 1, &global_pi, 0,
+					bgp_attr_get_mm_seqnum(attr), false /* setup_sync */,
+					NULL /* old_is_sync */);
 	} else {
 		/* Type-1 route */
 		struct bgp_evpn_es *es;
@@ -5289,10 +5314,9 @@ static void update_advertise_vni_routes(struct bgp *bgp, struct bgpevpn *vpn)
 
 		global_dest = bgp_evpn_global_node_get(
 			bgp->rib[afi][safi], afi, safi, &p, &vpn->prd, NULL);
-		update_evpn_route_entry(
-			bgp, vpn, afi, safi, global_dest, attr, NULL /* mac */,
-			NULL /* ip */, 1, &pi, 0, mac_mobility_seqnum(attr),
-			false /* setup_sync */, NULL /* old_is_sync */);
+		update_evpn_route_entry(bgp, vpn, afi, safi, global_dest, attr, NULL /* mac */,
+					NULL /* ip */, 1, &pi, 0, bgp_attr_get_mm_seqnum(attr),
+					false /* setup_sync */, NULL /* old_is_sync */);
 
 		/* Schedule for processing and unlock node. */
 		bgp_process(bgp, global_dest, pi, afi, safi);
@@ -5434,6 +5458,8 @@ static int process_type2_route(struct peer *peer, afi_t afi, safi_t safi,
 	uint8_t num_labels = 0;
 	uint32_t eth_tag;
 	int ret = 0;
+	esi_t esi;
+	uint8_t es_flags;
 
 	/* Type-2 route should be either 33, 37 or 49 bytes or an
 	 * additional 3 bytes if there is a second label (VNI):
@@ -5465,12 +5491,15 @@ static int process_type2_route(struct peer *peer, afi_t afi, safi_t safi,
 
 	/* Copy Ethernet Seg Identifier */
 	if (attr) {
-		STREAM_GET(&attr->esi, pkt, sizeof(esi_t));
+		STREAM_GET(&esi, pkt, sizeof(esi_t));
+		bgp_attr_set_esi(attr, &esi);
 
-		if (bgp_evpn_is_esi_local_and_non_bypass(&attr->esi))
-			SET_FLAG(attr->es_flags, ATTR_ES_IS_LOCAL);
+		es_flags = bgp_attr_get_es_flags(attr);
+		if (bgp_evpn_is_esi_local_and_non_bypass(bgp_attr_get_esi(attr)))
+			SET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
 		else
-			UNSET_FLAG(attr->es_flags, ATTR_ES_IS_LOCAL);
+			UNSET_FLAG(es_flags, ATTR_ES_IS_LOCAL);
+		bgp_attr_set_es_flags(attr, es_flags);
 	} else {
 		STREAM_FORWARD_GETP(pkt, sizeof(esi_t));
 	}
@@ -5761,16 +5790,16 @@ static int process_type5_route(struct peer *peer, afi_t afi, safi_t safi,
 	else if (!ipaddr_is_zero(&evpn->gw_ip))
 		evpn->type = OVERLAY_INDEX_GATEWAY_IP;
 	if (attr) {
-		if (is_zero_mac(&attr->rmac) &&
-		    !bgp_evpn_is_esi_valid(&evpn->eth_s_id) &&
-		    ipaddr_is_zero(&evpn->gw_ip) && label == 0) {
+		if (is_zero_mac(bgp_attr_get_rmac(attr)) &&
+		    !bgp_evpn_is_esi_valid(&evpn->eth_s_id) && ipaddr_is_zero(&evpn->gw_ip) &&
+		    label == 0) {
 			flog_err(EC_BGP_EVPN_ROUTE_INVALID,
 				 "%s - Rx EVPN Type-5 ESI, gateway-IP, RMAC and label all zero",
 				 peer->host);
 			is_valid_update = false;
 		}
 
-		if (is_mcast_mac(&attr->rmac) || is_bcast_mac(&attr->rmac))
+		if (is_mcast_mac(bgp_attr_get_rmac(attr)) || is_bcast_mac(bgp_attr_get_rmac(attr)))
 			is_valid_update = false;
 	}
 
@@ -5826,7 +5855,7 @@ static void evpn_mpattr_encode_type5(struct stream *s, const struct prefix *p,
 	stream_putc(s, 8 + 10 + 4 + 1 + len + 3);
 	stream_put(s, prd->val, 8);
 	if (attr && bre && bre->type == OVERLAY_INDEX_ESI)
-		stream_put(s, &attr->esi, sizeof(esi_t));
+		stream_put(s, bgp_attr_get_esi(attr), sizeof(esi_t));
 	else
 		stream_put(s, 0, sizeof(esi_t));
 	stream_putl(s, p_evpn_p->prefix_addr.eth_tag);
@@ -7254,7 +7283,7 @@ void bgp_evpn_encode_prefix(struct stream *s, const struct prefix *p,
 		stream_putc(s, len);
 		stream_put(s, prd->val, 8);   /* RD */
 		if (attr)
-			stream_put(s, &attr->esi, ESI_BYTES);
+			stream_put(s, bgp_attr_get_esi(attr), ESI_BYTES);
 		else
 			stream_put(s, 0, 10);
 		stream_putl(s, evp->prefix.macip_addr.eth_tag);	/* Ethernet Tag ID */
@@ -7373,6 +7402,11 @@ static int _bgp_nlri_parse_evpn_internal(struct peer *peer, struct attr *attr,
 	for (; pnt < lim; pnt += psize) {
 		/* Clear prefix structure. */
 		memset(&p, 0, sizeof(p));
+
+		if (attr) {
+			attr->attr_intern_reuse.valid = false;
+			attr->attr_intern_reuse.interned = NULL;
+		}
 
 		/* Deal with path-id if AddPath is supported. */
 		if (addpath_capable) {
@@ -8303,6 +8337,135 @@ static void link_l2vni_hash_to_l3vni(struct hash_bucket *bucket,
 		bgpevpn_link_to_l3vni(vpn);
 }
 
+/*
+ * Pick the address an L3VNI with an IPv6 tunnel source uses as its
+ * advertise-pip system IP. Remote VTEPs encapsulate towards it, so an
+ * address they cannot reach is of no use: the loopback carries ::1 before
+ * any address of the operator, and it is not link-local, so the generic
+ * global address lookup does not skip it. The anycast tunnel source often
+ * lives on the same loopback, and using it as the system IP would defeat
+ * advertise-pip.
+ */
+static bool bgp_evpn_get_pip_ipv6(struct interface *ifp, const struct in6_addr *vtep_ip,
+				  struct in6_addr *addr)
+{
+	struct connected *connected;
+	struct prefix *cp;
+
+	frr_each (if_connected, ifp->connected, connected) {
+		cp = connected->address;
+
+		if (cp->family != AF_INET6)
+			continue;
+
+		if (IN6_IS_ADDR_UNSPECIFIED(&cp->u.prefix6) ||
+		    IN6_IS_ADDR_LOOPBACK(&cp->u.prefix6) ||
+		    IN6_IS_ADDR_LINKLOCAL(&cp->u.prefix6) || IN6_IS_ADDR_MULTICAST(&cp->u.prefix6) ||
+		    IPV6_ADDR_SAME(&cp->u.prefix6, vtep_ip))
+			continue;
+
+		IPV6_ADDR_COPY(addr, &cp->u.prefix6);
+
+		return true;
+	}
+
+	return false;
+}
+
+/*
+ * Derive the advertise-pip system IP of a tenant VRF instance. A statically
+ * configured system IP takes precedence, otherwise the system IP follows the
+ * family of the L3VNI tunnel source: a global IPv6 address of the default VRF
+ * loopback for an IPv6 tunnel source, the EVPN instance router-id for an IPv4
+ * one.
+ *
+ * Returns true if the system IP changed.
+ */
+bool bgp_evpn_derive_pip_ip(struct bgp *bgp_vrf)
+{
+	struct ipaddr *pip_ip_static = &bgp_vrf->evpn_info->pip_ip_static;
+	struct ipaddr pip_ip = { .ipa_type = IPADDR_NONE };
+	struct bgp *bgp_evpn = bgp_get_evpn();
+	struct interface *ifp;
+	struct in6_addr addr;
+
+	/* Remote VTEPs encapsulate towards the system IP, so it can only stand
+	 * in for a tunnel source of its own family. The CLI takes an IPv4
+	 * address today, which leaves an IPv6 tunnel source to the loopback
+	 * lookup below. The tunnel source is unknown until zebra announces the
+	 * L3VNI, keep the configured address until then.
+	 */
+	if (!ipaddr_is_zero(pip_ip_static) &&
+	    (IS_IPADDR_NONE(&bgp_vrf->originator_ip) ||
+	     pip_ip_static->ipa_type == bgp_vrf->originator_ip.ipa_type)) {
+		pip_ip = *pip_ip_static;
+	} else if (IS_IPADDR_V6(&bgp_vrf->originator_ip)) {
+		ifp = if_get_vrf_loopback(VRF_DEFAULT);
+		if (ifp && bgp_evpn_get_pip_ipv6(ifp, &bgp_vrf->originator_ip.ipaddr_v6, &addr))
+			ipaddr_set_v6(&pip_ip, &addr);
+	} else if (bgp_evpn) {
+		ipaddr_set_v4(&pip_ip, bgp_evpn->router_id);
+	}
+
+	if (ipaddr_is_same(&bgp_vrf->evpn_info->pip_ip, &pip_ip))
+		return false;
+
+	if (bgp_debug_zebra(NULL))
+		zlog_debug("VRF %s vni %u advertise-pip primary ip %pIA replaced by %pIA",
+			   vrf_id_to_name(bgp_vrf->vrf_id), bgp_vrf->l3vni,
+			   &bgp_vrf->evpn_info->pip_ip, &pip_ip);
+
+	bgp_vrf->evpn_info->pip_ip = pip_ip;
+
+	return true;
+}
+
+/*
+ * The advertise-pip system IP of an L3VNI with an IPv6 tunnel source is taken
+ * from the default VRF loopback, which bgpd may well learn about only after
+ * zebra has announced the L3VNI. Re-derive it and re-advertise the routes
+ * carrying it whenever the addresses of that loopback change.
+ */
+void bgp_evpn_handle_pip_ip_change(struct interface *ifp)
+{
+	struct bgp *bgp_evpn = bgp_get_evpn();
+	struct listnode *node;
+	struct bgp *bgp_vrf;
+
+	if (ifp->vrf->vrf_id != VRF_DEFAULT || !if_is_loopback(ifp))
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp_vrf)) {
+		struct listnode *vni_node;
+		struct bgpevpn *vpn;
+
+		if (!bgp_vrf->l3vni || !IS_IPADDR_V6(&bgp_vrf->originator_ip))
+			continue;
+
+		/* nothing advertises the system IP unless PIP is in use, the
+		 * CLI derives it again when the feature is turned on
+		 */
+		if (!bgp_vrf->evpn_info->advertise_pip || !bgp_vrf->evpn_info->is_anycast_mac)
+			continue;
+
+		if (!bgp_evpn_derive_pip_ip(bgp_vrf))
+			continue;
+
+		update_advertise_vrf_routes(bgp_vrf);
+
+		/* the SVI MAC-IP routes of the L2VNIs carry it as well */
+		if (!bgp_evpn)
+			continue;
+
+		for (ALL_LIST_ELEMENTS_RO(bgp_vrf->l2vnis, vni_node, vpn)) {
+			if (!bgp_evpn_is_svi_macip_enabled(vpn))
+				continue;
+
+			update_routes_for_vni(bgp_evpn, vpn);
+		}
+	}
+}
+
 int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id, struct ethaddr *svi_rmac,
 			     struct ethaddr *vrr_rmac, struct ipaddr *originator_ip, int filter,
 			     ifindex_t svi_ifindex, bool is_anycast_mac)
@@ -8371,24 +8534,8 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id, struct ethaddr *svi_r
 	/* PIP user configured mac is not present use svi mac as sys mac */
 	if (is_zero_mac(&bgp_vrf->evpn_info->pip_rmac_static))
 		memcpy(&bgp_vrf->evpn_info->pip_rmac, svi_rmac, ETH_ALEN);
-	/* for v6 vtep_ip assign lo primary v6 address as pip,
-	 * for v4 vtep_ip bgp instance router-id as pip in bgp_evpn_init.
-	 */
-	if (IS_IPADDR_V6(&bgp_vrf->originator_ip)) {
-		struct interface *ifp;
-		struct in6_addr addr;
-
-		ifp = if_get_vrf_loopback(VRF_DEFAULT);
-		if (ifp && if_get_ipv6_global(ifp, &addr)) {
-			if (bgp_debug_zebra(NULL))
-				zlog_debug("%s vni %u ifp %s addr %pI6 copy as pip", __func__,
-					   bgp_vrf->l3vni, ifp->name, &addr);
-			ipaddr_set_v6(&bgp_vrf->evpn_info->pip_ip, &addr);
-		} else if (ifp)
-			if (bgp_debug_zebra(NULL))
-				zlog_debug("%s vni %u ifp %s v6 addr not found, skip pip assignment",
-					   __func__, bgp_vrf->l3vni, ifp->name);
-	}
+	/* the system IP follows the family of the L3VNI tunnel source */
+	bgp_evpn_derive_pip_ip(bgp_vrf);
 
 	if (bgp_debug_zebra(NULL))
 		zlog_debug("VRF %s vni %u pip %s IP %pIA RMAC %pEA sys RMAC %pEA static RMAC %pEA is_anycast_mac %s",
@@ -8759,6 +8906,12 @@ int bgp_evpn_local_vni_add(struct bgp *bgp, vni_t vni,
 		}
 	}
 
+	/* The flooding mode of the VNI must be conveyed to zebra too, inherit
+	 * included: zebra may still have a mode of its own for the VNI that was
+	 * removed while the VNI was down, or by a bgpd restart.
+	 */
+	bgp_zebra_vxlan_flood_control(bgp, vpn);
+
 	/* If we are advertising gateway mac-ip
 	   It needs to be conveyed again to zebra */
 	bgp_zebra_advertise_gw_macip(bgp, vpn->advertise_gw_macip, vpn->vni);
@@ -8780,6 +8933,11 @@ int bgp_evpn_local_vni_add(struct bgp *bgp, vni_t vni,
  */
 void bgp_evpn_flood_control_change(struct bgp *bgp)
 {
+	/* The global mode first, for the VNIs that inherit it in zebra. zebra
+	 * gets it with advertise-all-vni otherwise.
+	 */
+	if (EVPN_ENABLED(bgp))
+		bgp_zebra_vxlan_flood_control(bgp, NULL);
 	hash_iterate(bgp->vnihash, advertise_withdraw_type3, bgp);
 }
 
@@ -9599,21 +9757,55 @@ bool bgp_evpn_mpath_has_dvni(const struct bgp *bgp_vrf,
 
 
 /*
+ * The system IP is only usable as a nexthop if it is set and belongs to the
+ * same family as the VTEP-IP it replaces. struct ipaddr is a union, taking
+ * the address of the other family would advertise the bytes of whatever is
+ * stored in it, padded with zeroes.
+ */
+static bool bgp_evpn_pip_ip_usable(struct bgp *bgp_vrf, const struct ipaddr *vtep_ip)
+{
+	struct ipaddr *pip_ip = &bgp_vrf->evpn_info->pip_ip;
+
+	if (pip_ip->ipa_type != vtep_ip->ipa_type)
+		return false;
+
+	return !ipaddr_is_zero(pip_ip);
+}
+
+/*
  * From tenant vrf instance's L3VNI source VTEP_IP fill V4 or V6
  * version of attr's nexthop field from PIP.
  */
 void bgp_evpn_fill_rmac_nh_to_attr(struct bgp *bgp_vrf, struct attr *attr, struct prefix_evpn *evp,
 				   struct ipaddr *vtep_ip)
 {
+	bool use_pip;
+
 	if (!bgp_vrf || !attr)
 		return;
+
+	use_pip = bgp_vrf->evpn_info->advertise_pip && bgp_vrf->evpn_info->is_anycast_mac;
+
+	/* The system IP is derived from the L3VNI tunnel source, it is not
+	 * available before zebra has announced the L3VNI. Both the RMAC and
+	 * the nexthop have to fall back to the anycast values then, remote
+	 * VTEPs use the pair to encapsulate towards this VTEP.
+	 */
+	if (use_pip && !bgp_evpn_pip_ip_usable(bgp_vrf, &bgp_vrf->originator_ip)) {
+		if (bgp_debug_zebra(NULL))
+			zlog_debug("VRF %s evp %pFX advertise-pip primary ip %pIA does not match VTEP-IP %pIA, using the anycast IP",
+				   vrf_id_to_name(bgp_vrf->vrf_id), evp,
+				   &bgp_vrf->evpn_info->pip_ip, &bgp_vrf->originator_ip);
+		use_pip = false;
+	}
+
 	/* Advertise Primary IP (PIP) is enabled, send individual
 	 * IP (default instance router-id) as nexthop.
 	 * PIP is disabled or vrr interface is not present
 	 * use anycast-IP as nexthop and anycast RMAC.
 	 */
-	if (!bgp_vrf->evpn_info->advertise_pip || (!bgp_vrf->evpn_info->is_anycast_mac)) {
-		memcpy(&attr->rmac, &bgp_vrf->rmac, ETH_ALEN);
+	if (!use_pip) {
+		bgp_attr_set_rmac(attr, &bgp_vrf->rmac);
 		if (IS_IPADDR_V4(&bgp_vrf->originator_ip)) {
 			attr->nexthop = bgp_vrf->originator_ip.ipaddr_v4;
 			attr->mp_nexthop_global_in = bgp_vrf->originator_ip.ipaddr_v4;
@@ -9626,39 +9818,11 @@ void bgp_evpn_fill_rmac_nh_to_attr(struct bgp *bgp_vrf, struct attr *attr, struc
 		if (vtep_ip)
 			*vtep_ip = bgp_vrf->originator_ip;
 	} else {
-		/* copy sys rmac */
-		memcpy(&attr->rmac, &bgp_vrf->evpn_info->pip_rmac, ETH_ALEN);
-		/* L3VNI VTEP-IP is IPv4 copy v4 PIP IP, otherwise copy
-		 * v6 PIP IP for nexthop path attribute
-		 */
+		/* copy sys rmac and the system IP of the VTEP-IP family */
+		bgp_attr_set_rmac(attr, &bgp_vrf->evpn_info->pip_rmac);
+		bgp_evpn_vtep_ip_to_attr_nh(&bgp_vrf->evpn_info->pip_ip, attr);
 		if (vtep_ip)
 			*vtep_ip = bgp_vrf->evpn_info->pip_ip;
-
-		if (IS_IPADDR_V4(&bgp_vrf->originator_ip)) {
-			attr->mp_nexthop_len = BGP_ATTR_NHLEN_IPV4;
-			if (bgp_vrf->evpn_info->pip_ip.ipaddr_v4.s_addr != INADDR_ANY) {
-				attr->nexthop = bgp_vrf->evpn_info->pip_ip.ipaddr_v4;
-				attr->mp_nexthop_global_in = bgp_vrf->evpn_info->pip_ip.ipaddr_v4;
-				bgp_attr_set(attr, BGP_ATTR_NEXT_HOP);
-			} else if (bgp_vrf->evpn_info->pip_ip.ipaddr_v4.s_addr == INADDR_ANY) {
-				if (bgp_debug_zebra(NULL))
-					zlog_debug("VRF %s evp %pFX advertise-pip primary ip is not configured",
-						   vrf_id_to_name(bgp_vrf->vrf_id), evp);
-			}
-		} else if (IS_IPADDR_V6(&bgp_vrf->originator_ip)) {
-			attr->mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
-			if (!IN6_IS_ADDR_UNSPECIFIED(&bgp_vrf->evpn_info->pip_ip.ipaddr_v6)) {
-				IPV6_ADDR_COPY(&attr->mp_nexthop_global,
-					       &bgp_vrf->evpn_info->pip_ip.ipaddr_v6);
-				if (bgp_debug_zebra(NULL))
-					zlog_debug("%s ipv6 vtep, pip %pI6 address as nexthop",
-						   __func__, &bgp_vrf->evpn_info->pip_ip.ipaddr_v6);
-			} else if (IN6_IS_ADDR_UNSPECIFIED(&bgp_vrf->evpn_info->pip_ip.ipaddr_v6)) {
-				if (bgp_debug_zebra(NULL))
-					zlog_debug("VRF %s evp %pFX advertise-pip primary ip is not configured",
-						   vrf_id_to_name(bgp_vrf->vrf_id), evp);
-			}
-		}
 	}
 }
 

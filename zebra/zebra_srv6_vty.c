@@ -746,11 +746,7 @@ static void unset_srv6_encap_source_address(void)
 	dplane_srv6_encap_srcaddr_set(&in6addr_any, NS_DEFAULT);
 }
 
-DEFUN (no_srv6,
-       no_srv6_cmd,
-       "no srv6",
-       NO_STR
-       "Segment Routing SRv6\n")
+static void zebra_srv6_locators_delete_all(void)
 {
 	struct zebra_srv6 *srv6 = zebra_srv6_get_default();
 	struct srv6_locator *locator;
@@ -779,9 +775,28 @@ DEFUN (no_srv6,
 
 		zebra_srv6_locator_delete(locator);
 	}
+}
+
+DEFUN (no_srv6,
+       no_srv6_cmd,
+       "no srv6",
+       NO_STR
+       "Segment Routing SRv6\n")
+{
+	zebra_srv6_locators_delete_all();
 
 	unset_srv6_encap_source_address();
 
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_srv6_locators,
+       no_srv6_locators_cmd,
+       "no locators",
+       NO_STR
+       "Segment Routing SRv6 locators\n")
+{
+	zebra_srv6_locators_delete_all();
 	return CMD_SUCCESS;
 }
 
@@ -970,6 +985,13 @@ DEFPY (locator_prefix,
 			prefix->prefixlen + func_bit_len + 0);
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+
+	/* Nothing changed (e.g., configuration replayed): do not flap the locator */
+	if (locator->status_up && prefix_same(&locator->prefix, prefix) &&
+	    locator->block_bits_length == block_bit_len &&
+	    locator->node_bits_length == node_bit_len &&
+	    locator->function_bits_length == func_bit_len && locator->argument_bits_length == 0)
+		return CMD_SUCCESS;
 
 	locator->prefix = *prefix;
 	locator->block_bits_length = block_bit_len;
@@ -1264,6 +1286,8 @@ DEFUN(no_srv6_sid_format_f3216_usid,
 	format = srv6_sid_format_lookup(SRV6_SID_FORMAT_USID_F3216_NAME);
 	assert(format);
 
+	zebra_srv6_sid_format_change_start(format);
+
 	format->config.usid.lib_start = SRV6_SID_FORMAT_USID_F3216_LIB_START;
 	format->config.usid.elib_start = SRV6_SID_FORMAT_USID_F3216_ELIB_START;
 	format->config.usid.elib_end = SRV6_SID_FORMAT_USID_F3216_ELIB_END;
@@ -1272,7 +1296,7 @@ DEFUN(no_srv6_sid_format_f3216_usid,
 	format->config.usid.ewlib_start = SRV6_SID_FORMAT_USID_F3216_EWLIB_START;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1304,6 +1328,8 @@ DEFUN(no_srv6_sid_format_f4816_usid,
 	format = srv6_sid_format_lookup(SRV6_SID_FORMAT_USID_F4816_NAME);
 	assert(format);
 
+	zebra_srv6_sid_format_change_start(format);
+
 	format->config.usid.lib_start = SRV6_SID_FORMAT_USID_F4816_LIB_START;
 	format->config.usid.elib_start = SRV6_SID_FORMAT_USID_F4816_ELIB_START;
 	format->config.usid.elib_end = SRV6_SID_FORMAT_USID_F4816_ELIB_END;
@@ -1312,7 +1338,7 @@ DEFUN(no_srv6_sid_format_f4816_usid,
 	format->config.usid.ewlib_start = SRV6_SID_FORMAT_USID_F4816_EWLIB_START;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1344,11 +1370,13 @@ DEFUN(no_srv6_sid_format_f4024_uncompressed,
 	format = srv6_sid_format_lookup(SRV6_SID_FORMAT_UNCOMPRESSED_F4024_NAME);
 	assert(format);
 
+	zebra_srv6_sid_format_change_start(format);
+
 	format->config.uncompressed.explicit_start =
 		SRV6_SID_FORMAT_UNCOMPRESSED_F4024_EXPLICIT_RANGE_START;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1362,10 +1390,11 @@ DEFPY(srv6_sid_format_usid_lib,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.lib_start = start;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1380,6 +1409,7 @@ DEFPY(no_srv6_sid_format_usid_lib,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
+	zebra_srv6_sid_format_change_start(format);
 	if (strmatch(format->name, SRV6_SID_FORMAT_USID_F3216_NAME))
 		format->config.usid.lib_start =
 			SRV6_SID_FORMAT_USID_F3216_LIB_START;
@@ -1389,7 +1419,7 @@ DEFPY(no_srv6_sid_format_usid_lib,
 		assert(0);
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1414,11 +1444,12 @@ DEFPY(srv6_sid_format_usid_lib_explicit,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.elib_start = start;
 	format->config.usid.elib_end = end;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1436,6 +1467,7 @@ DEFPY(no_srv6_sid_format_usid_lib_explicit,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
+	zebra_srv6_sid_format_change_start(format);
 	if (strmatch(format->name, SRV6_SID_FORMAT_USID_F3216_NAME)) {
 		format->config.usid.elib_start =
 			SRV6_SID_FORMAT_USID_F3216_ELIB_START;
@@ -1449,9 +1481,30 @@ DEFPY(no_srv6_sid_format_usid_lib_explicit,
 	}
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
+}
+
+/*
+ * The Wide LIB is an array indexed by the offset of a SID function from
+ * wlib_start, so the Explicit Wide LIB cannot start below it. The allocation
+ * and release paths clamp the start to wlib_start; warn when the configured
+ * ranges rely on that, but leave the configured values alone.
+ *
+ * The two ranges are saved as separate config lines and applied one at a time,
+ * so a setter that rejected or adjusted based on the other range's current
+ * value would depend on the order the lines happen to be replayed in.
+ */
+static void srv6_sid_format_usid_wlib_warn(struct vty *vty, const struct srv6_sid_format *format)
+{
+	if (format->config.usid.ewlib_start >= format->config.usid.wlib_start)
+		return;
+
+	vty_out(vty,
+		"%% Explicit Wide LIB start (%u) is below the Wide LIB start (%u), the Explicit Wide LIB starts at %u\n",
+		format->config.usid.ewlib_start, format->config.usid.wlib_start,
+		format->config.usid.wlib_start);
 }
 
 DEFPY(srv6_sid_format_usid_wlib,
@@ -1473,19 +1526,14 @@ DEFPY(srv6_sid_format_usid_wlib,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	if (start > format->config.usid.ewlib_start) {
-		vty_out(vty,
-			"%% Wide LIB start (%" PRId64
-			") cannot be greater than the Explicit Wide LIB start (%u)\n",
-			start, format->config.usid.ewlib_start);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.wlib_start = start;
 	format->config.usid.wlib_end = end;
 
+	srv6_sid_format_usid_wlib_warn(vty, format);
+
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1513,18 +1561,14 @@ DEFPY(no_srv6_sid_format_usid_wlib,
 		assert(0);
 	}
 
-	if (wlib_start > format->config.usid.ewlib_start) {
-		vty_out(vty,
-			"%% Default Wide LIB start (%u) would be greater than the Explicit Wide LIB start (%u), remove the Explicit Wide LIB first\n",
-			wlib_start, format->config.usid.ewlib_start);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.wlib_start = wlib_start;
 	format->config.usid.wlib_end = wlib_end;
 
+	srv6_sid_format_usid_wlib_warn(vty, format);
+
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1539,18 +1583,13 @@ DEFPY(srv6_sid_format_usid_wide_lib_explicit,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
-	if (start < format->config.usid.wlib_start) {
-		vty_out(vty,
-			"%% Explicit Wide LIB start (%" PRId64
-			") cannot be less than Wide LIB start (%u)\n",
-			start, format->config.usid.wlib_start);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.ewlib_start = start;
 
+	srv6_sid_format_usid_wlib_warn(vty, format);
+
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1574,17 +1613,13 @@ DEFPY(no_srv6_sid_format_usid_wide_lib_explicit,
 	else
 		assert(0);
 
-	if (ewlib_start < format->config.usid.wlib_start) {
-		vty_out(vty,
-			"%% Default Explicit Wide LIB start (%u) would be less than the Wide LIB start (%u), remove the Wide LIB first\n",
-			ewlib_start, format->config.usid.wlib_start);
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
+	zebra_srv6_sid_format_change_start(format);
 	format->config.usid.ewlib_start = ewlib_start;
 
+	srv6_sid_format_usid_wlib_warn(vty, format);
+
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1598,10 +1633,11 @@ DEFPY(srv6_sid_format_explicit,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
+	zebra_srv6_sid_format_change_start(format);
 	format->config.uncompressed.explicit_start = start;
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1616,6 +1652,7 @@ DEFPY(no_srv6_sid_format_explicit,
 {
 	VTY_DECLVAR_CONTEXT(srv6_sid_format, format);
 
+	zebra_srv6_sid_format_change_start(format);
 	if (strmatch(format->name, SRV6_SID_FORMAT_UNCOMPRESSED_F4024_NAME))
 		format->config.uncompressed.explicit_start =
 			SRV6_SID_FORMAT_UNCOMPRESSED_F4024_EXPLICIT_RANGE_START;
@@ -1623,7 +1660,7 @@ DEFPY(no_srv6_sid_format_explicit,
 		assert(0);
 
 	/* Notify zclients that the format has changed */
-	zebra_srv6_sid_format_changed_cb(format);
+	zebra_srv6_sid_format_change_finish(format);
 
 	return CMD_SUCCESS;
 }
@@ -1861,6 +1898,7 @@ void zebra_srv6_vty_init(void)
 	install_element(SEGMENT_ROUTING_NODE, &srv6_cmd);
 	install_element(SEGMENT_ROUTING_NODE, &no_srv6_cmd);
 	install_element(SRV6_NODE, &srv6_locators_cmd);
+	install_element(SRV6_NODE, &no_srv6_locators_cmd);
 	install_element(SRV6_NODE, &srv6_encap_cmd);
 	install_element(SRV6_NODE, &no_srv6_encap_cmd);
 	install_element(SRV6_NODE, &srv6_sid_formats_cmd);

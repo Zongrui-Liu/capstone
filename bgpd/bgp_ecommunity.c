@@ -673,7 +673,7 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 	int separator = 0;
 	const char *p = str;
 	char *endptr;
-	struct in_addr ip;
+	struct in_addr ip = {};
 	struct in6_addr ip6;
 	as_t as = 0;
 	uint32_t val = 0;
@@ -783,17 +783,27 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 	 * OPQR:    Four byte value
 	 *
 	 */
-	/* IPv6 case : look for last ':' */
+	/* IPv6 case : look for the last ':' in this token. */
 	if (*token == ecommunity_token_rt6 ||
 	    *token == ecommunity_token_val6) {
-		const char *limit;
+		const char *token_end;
+		const char *limit = NULL;
+		const char *scan;
+		char addrbuf[INET6_ADDRSTRLEN];
 
-		limit = strrchr(p, ':');
-		endptr = (char *)limit;
-		if (!endptr)
+		token_end = p;
+		while (*token_end != '\0' && !isspace((unsigned char)*token_end))
+			token_end++;
+		for (scan = token_end; scan > p; scan--) {
+			if (*(scan - 1) == ':') {
+				limit = scan - 1;
+				break;
+			}
+		}
+		if (!limit)
 			goto error;
 
-		endptr++;
+		endptr = (char *)(limit + 1);
 		errno = 0;
 		tmp_as = strtoul(endptr, &endptr, 10);
 		/* 'unsigned long' is a uint64 on 64-bit
@@ -803,13 +813,15 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 		 * 32-bit we can check for errno (set to ERANGE
 		 * upon overflow).
 		 */
-		if (*endptr != '\0' || tmp_as == BGP_AS4_MAX || errno)
+		if (endptr != token_end || tmp_as == BGP_AS4_MAX || errno)
 			goto error;
 		as = (as_t)tmp_as;
 
-		memcpy(buf, p, (limit - p));
-		buf[limit - p] = '\0';
-		ret = inet_pton(AF_INET6, buf, &ip6);
+		if ((size_t)(limit - p) >= sizeof(addrbuf))
+			goto error;
+		memcpy(addrbuf, p, limit - p);
+		addrbuf[limit - p] = '\0';
+		ret = inet_pton(AF_INET6, addrbuf, &ip6);
 		if (ret == 0)
 			goto error;
 
@@ -820,9 +832,8 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 			goto error;
 
 		*token = ecommunity_token_val6;
-		while (isdigit((unsigned char)*p) || *p == ':' || *p == '.') {
+		while (*p != '\0' && !isspace((unsigned char)*p))
 			p++;
-		}
 		return p;
 	}
 	while (isdigit((unsigned char)*p) || *p == ':' || *p == '.') {
@@ -906,6 +917,16 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 
 	/* Low digit part must be there. */
 	if (!digit && (!separator || !val_color_set))
+		goto error;
+
+	/* Only Color may be specified without the ':' separator, everything
+	 * else is in ASN:NN or A.B.C.D:NN format.
+	 */
+	if (sub_type != ECOMMUNITY_COLOR && (!separator || !digit))
+		goto error;
+
+	/* Node Target is always A.B.C.D:0, the low-order part is reserved */
+	if (sub_type == ECOMMUNITY_NODE_TARGET && (ecomm_type != ECOMMUNITY_ENCODE_IP || val != 0))
 		goto error;
 
 	if (ecomm_type != ECOMMUNITY_ENCODE_IP) {
@@ -1127,6 +1148,13 @@ static int ecommunity_rt_soo_str(char *buf, size_t bufsz, const uint8_t *pnt,
 					      ECOMMUNITY_SIZE);
 }
 
+/*
+ * Exclusive upper bound of a decoded IEEE link bandwidth: 0x1p64f is
+ * exactly 2^64, one more than UINT64_MAX (which rounds up to 2^64 when
+ * stored as float). Values at or above it saturate to UINT64_MAX.
+ */
+#define BGP_LINK_BW_MAX 0x1p64f
+
 /* Helper function to convert IEEE-754 Floating Point to uint64 */
 static uint64_t ieee_float_uint32_to_uint64(uint32_t u)
 {
@@ -1135,6 +1163,14 @@ static uint64_t ieee_float_uint32_to_uint64(uint32_t u)
 		uint32_t d;
 	} f = {.d = u};
 
+	/*
+	 * Bound peer-supplied values before conversion: NaN and nonpositive
+	 * values map to zero; values >= 2^64 (including +inf) saturate.
+	 */
+	if (!(f.r > 0.0f))
+		return 0;
+	if (f.r >= BGP_LINK_BW_MAX)
+		return UINT64_MAX;
 	return (uint64_t)f.r;
 }
 
@@ -1145,7 +1181,7 @@ static int ecommunity_lb_str(char *buf, size_t bufsz, const uint8_t *pnt,
 	as_t as;
 	uint32_t bw_tmp;
 	uint64_t bw;
-	char bps_buf[20] = {0};
+	char bps_buf[32] = { 0 };
 
 	as = (*pnt++ << 8);
 	as |= (*pnt++);
@@ -1175,7 +1211,7 @@ static int ipv6_ecommunity_lb_str(char *buf, size_t bufsz, const uint8_t *pnt,
 	int len = 0;
 	as_t as = 0;
 	uint64_t bw = 0;
-	char bps_buf[20] = { 0 };
+	char bps_buf[32] = { 0 };
 
 	if (length < IPV6_ECOMMUNITY_SIZE)
 		goto done;
@@ -1550,7 +1586,7 @@ static char *_ecommunity_ecom2str(struct ecommunity *ecom, int format, int filte
 				snprintf(encbuf, sizeof(encbuf),
 					 "FS:redirect VRF %s", buf);
 			} else if (sub_type == ECOMMUNITY_REDIRECT_VRF) {
-				char buf[16];
+				char buf[ECOMMUNITY_STRLEN];
 
 				memset(buf, 0, sizeof(buf));
 				ecommunity_rt_soo_str(

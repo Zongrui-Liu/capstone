@@ -66,6 +66,8 @@ struct bfd_dplane_ctx {
 	uint16_t last_id;
 	/** What the data plane declared it supports. \see BFD_DP_CAPABILITIES. */
 	uint64_t caps;
+	/** Whether it has declared them on this connection. */
+	bool caps_declared;
 
 	/** Input buffer data. */
 	struct stream *inbuf;
@@ -620,6 +622,7 @@ static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id,
 	struct bfddp_message_header *bh;
 	size_t rlen = 0, reads = 0;
 	ssize_t rv;
+	bool found;
 
 	/*
 	 * Reclaim space consumed by previous calls. Synchronous callers
@@ -714,9 +717,11 @@ skip_read:
 
 		/*
 		 * Handle incoming message with callback if the ID matches,
-		 * otherwise fallback to default handler.
+		 * otherwise fallback to default handler. Decided here: the
+		 * pulldown below can move the message out from under `bh`.
 		 */
-		if (id && ntohs(bh->id) == id)
+		found = id && ntohs(bh->id) == id;
+		if (found)
 			cb((struct bfddp_message *)bh, arg);
 		else
 			bfd_dplane_handle_message((struct bfddp_message *)bh,
@@ -735,9 +740,18 @@ skip_read:
 		}
 
 		/* We found the message, return to caller. */
-		if (id && ntohs(bh->id) == id)
-			break;
+		if (found)
+			return 0;
 	}
+
+	/*
+	 * The answer can arrive after other messages the data plane had
+	 * queued, which are handled above. Returning now would leave the
+	 * caller without it, and the reply would arrive while the next
+	 * request waits, to be dropped as unexpected.
+	 */
+	if (id)
+		goto read_again;
 
 	return 0;
 }
@@ -758,10 +772,17 @@ static void bfd_dplane_read(struct event *t)
 /* The capabilities a data plane must have declared to run this session. */
 static uint64_t bfd_dplane_session_needs(const struct bfd_session *bs)
 {
+	struct listnode *node;
+	struct key *key;
 	uint64_t needs = 0;
 
-	if (bs->kc)
-		needs |= BFDDP_CAP_SESSION_AUTH;
+	if (!bs->kc)
+		return needs;
+
+	needs |= BFDDP_CAP_SESSION_AUTH;
+	for (ALL_LIST_ELEMENTS_RO(bs->kc->key, node, key))
+		if (key->hash_algo == KEYCHAIN_ALGO_SHA1)
+			needs |= BFDDP_CAP_AUTH_RFC_SHA1;
 
 	return needs;
 }
@@ -785,6 +806,8 @@ static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
 {
 	struct bfd_session *bs = hb->data;
 	struct bfd_dplane_ctx *bdc = arg;
+	struct interface *ifp;
+	struct vrf *vrf;
 
 	if (bs->bdc != NULL)
 		return;
@@ -793,8 +816,19 @@ static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
 	if (!bfd_dplane_can_run(bdc, bs))
 		return;
 
+	ifp = bs->ifp;
+	vrf = bs->vrf;
+
 	/* Disable software session. */
 	bfd_session_disable(bs);
+
+	/*
+	 * Disabling forgets the interface and VRF the session was enabled
+	 * with, but the data plane needs the interface to know where the
+	 * session runs. Neither changed by moving the session.
+	 */
+	bs->ifp = ifp;
+	bs->vrf = vrf;
 
 	/* Move session to data plane. */
 	if (_bfd_dplane_add_session(bdc, bs) != 0) {
@@ -873,6 +907,7 @@ static void bfd_dplane_capabilities_handle(struct bfd_dplane_ctx *bdc,
 	}
 
 	bdc->caps = be64toh(msg->data.capabilities.capabilities);
+	bdc->caps_declared = true;
 
 	/*
 	 * The set replaces the previous one. Take back what the data plane
@@ -880,6 +915,25 @@ static void bfd_dplane_capabilities_handle(struct bfd_dplane_ctx *bdc,
 	 */
 	bfd_key_iterate(_bfd_session_withdraw_dplane, bdc);
 	bfd_key_iterate(_bfd_session_register_dplane, bdc);
+
+	/* What it declined now runs in bfdd. */
+	bfd_vrfs_listen_update();
+}
+
+/*
+ * A data plane is connected and has declared what it supports: a session
+ * left in bfdd then is one it cannot run, not one it is about to take.
+ */
+bool bfd_dplane_declared(void)
+{
+	struct bfd_dplane_ctx *bdc;
+
+	TAILQ_FOREACH (bdc, &bglobal.bg_dplaneq, entry) {
+		if (bdc->sock != -1 && !bdc->connecting && bdc->caps_declared)
+			return true;
+	}
+
+	return false;
 }
 
 /*
@@ -946,6 +1000,7 @@ static void bfd_dplane_ctx_free(struct bfd_dplane_ctx *bdc)
 		event_cancel(&bdc->outbufev);
 		event_add_timer(master, bfd_dplane_client_connect, bdc, 3,
 				&bdc->connectev);
+		bfd_vrfs_listen_update();
 		return;
 	}
 
@@ -968,6 +1023,9 @@ free_resources:
 	event_cancel(&bdc->inbufev);
 	event_cancel(&bdc->outbufev);
 	XFREE(MTYPE_BFDD_DPLANE_CTX, bdc);
+
+	if (!bglobal.bg_shutdown)
+		bfd_vrfs_listen_update();
 }
 
 static void _bfd_dplane_session_fill(const struct bfd_session *bs,
@@ -1131,6 +1189,7 @@ static void _bfd_dplane_client_bootstrap(struct bfd_dplane_ctx *bdc)
 
 	/* Whatever answers this time declares its own capabilities. */
 	bdc->caps = 0;
+	bdc->caps_declared = false;
 
 	/* Clean up buffers. */
 	stream_reset(bdc->inbuf);
@@ -1602,6 +1661,8 @@ static int bfd_dplane_send_session_auth(const struct bfd_session *bs)
 			}
 
 			keys[count].type = type;
+			if (key->hash_algo == KEYCHAIN_ALGO_SHA1)
+				keys[count].flags = BFDDP_AUTH_KEY_RFC_SHA1;
 			keys[count].key_id = (uint8_t)key->index;
 			keys[count].key_len = (uint8_t)keylen;
 			keys[count].send.start = htobe64((uint64_t)key->send.start);
