@@ -7,6 +7,8 @@ identity assignments to the pre-wired access ports rotate.
 import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
+import shlex
 from pathlib import Path
 import time
 
@@ -46,6 +48,9 @@ class RingMover:
     Alternative live mode (comparative diagnostic):
       keep interfaces UP, flush ALL old IPv4 addresses, add ALL new
       IPv4 addresses, then change MACs LAST to trigger arp_notify.
+      Optional mac_first order: flush IPv4, change MACs, add IPv4.
+      Optional ip_first_combined: flush globally, then IP/MAC/route per host
+      in one ordered ip batch (not atomic).
 
     Operations on separate host namespaces are submitted to a thread pool, but
     Linux does NOT guarantee exact hardware-synchronous execution. Actual
@@ -55,7 +60,7 @@ class RingMover:
     def __init__(self, tgen, leaves, robot_count,
                  trigger_gateway_ping=True, kernel_arp_notify=False,
                  verify_local_state=False, movement_mode="down_up",
-                 post_move_action=None):
+                 post_move_action=None, execution_backend=None):
         self.tgen = tgen
         self.rings = active_rings(robot_count)
         self.slots = tuple(name for ring in self.rings for name in ring)
@@ -93,6 +98,27 @@ class RingMover:
         if movement_mode not in ("down_up", "live"):
             raise ValueError("movement_mode must be down_up or live")
         self.movement_mode = movement_mode
+        self.live_order = os.environ.get("CAPSTONE_RING_LIVE_ORDER", "ip_first").strip().lower()
+        if self.live_order not in ("ip_first", "mac_first", "ip_first_combined"):
+            raise ValueError("CAPSTONE_RING_LIVE_ORDER must be ip_first, mac_first or ip_first_combined")
+        # Opt-in execution backend; legacy behavior remains the default.
+        self.execution_backend = execution_backend or os.environ.get("CAPSTONE_RING_EXEC_BACKEND", "legacy")
+        if self.execution_backend not in ("legacy", "batch"):
+            raise ValueError("CAPSTONE_RING_EXEC_BACKEND must be legacy or batch")
+        if self.movement_mode == "live" and self.live_order == "ip_first_combined" and self.execution_backend != "batch":
+            raise ValueError("ip_first_combined requires CAPSTONE_RING_EXEC_BACKEND=batch")
+        verify_mode = os.environ.get("CAPSTONE_RING_COMBINE_VERIFY", "0").strip()
+        if verify_mode not in ("0", "1"):
+            raise ValueError("CAPSTONE_RING_COMBINE_VERIFY must be 0 or 1")
+        self.combine_verify = verify_mode == "1"
+        if self.combine_verify and not (self.movement_mode == "live" and
+                self.live_order == "ip_first_combined" and self.execution_backend == "batch"
+                and self.verify_local_state):
+            raise ValueError("Combined verification requires live ip_first_combined, batch, and verify_local_state=True")
+        workers = int(os.environ.get("CAPSTONE_RING_WORKERS", "32"))
+        if workers < 1:
+            raise ValueError("CAPSTONE_RING_WORKERS must be positive")
+        self.workers = min(workers, len(self.slots))
         if self.kernel_arp_notify:
             # This runs inside each robot host network namespace.
             # Linux then sends GARP on eth0 UP/MAC changes.
@@ -110,11 +136,18 @@ class RingMover:
 
     def _parallel(self, fn):
         results = {}
-        with ThreadPoolExecutor(max_workers=min(32, len(self.slots))) as pool:
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
             futures = {pool.submit(fn, host): host for host in self.slots}
             for future in as_completed(futures):
                 results[futures[future]] = future.result()
         return results
+
+    @staticmethod
+    def _ip_batch(node, *commands, json_output=False):
+        # One ip process in this host namespace. No -force: fail fast.
+        # A batch is ordered, not transactional; errors abort the cycle.
+        payload = " ".join(shlex.quote(command) for command in commands)
+        return node.cmd_raises("printf '%s\\n' " + payload + (" | ip -j -batch -" if json_output else " | ip -4 -batch -"))
 
     def step(self):
         """Run one 4/8-way rotation, returning batch timing information.
@@ -125,12 +158,15 @@ class RingMover:
         new_assignment = self.rotated()
         start = time.time()
         self.host_timing_latest = []
+        live_flush_seconds = live_ip_route_seconds = live_mac_verify_seconds = live_mac_launch_skew = ""
+        live_combined_seconds = live_combined_launch_skew = live_combined_verify_seconds = ""
+        live_combined_program_verify_seconds = live_combined_completion_skew = ""
 
-        def verify_identity(name):
+        def verify_identity(name, output=None):
             if not self.verify_local_state:
                 return
             node = self.tgen.net[name]
-            data = json.loads(node.cmd_raises("ip -j address show dev eth0"))
+            data = json.loads(node.cmd_raises("ip -j address show dev eth0") if output is None else output)
             if len(data) != 1:
                 raise AssertionError("{}: eth0 not found".format(name))
             link = data[0]
@@ -150,8 +186,11 @@ class RingMover:
             def disconnect(name):
                 began = time.time()
                 node = self.tgen.net[name]
-                node.cmd_raises("ip link set dev eth0 down")
-                node.cmd_raises("ip -4 addr flush dev eth0")
+                if self.execution_backend == "batch":
+                    self._ip_batch(node, "link set dev eth0 down", "address flush dev eth0")
+                else:
+                    node.cmd_raises("ip link set dev eth0 down")
+                    node.cmd_raises("ip -4 addr flush dev eth0")
                 return began
 
             phase_start = time.monotonic()
@@ -161,8 +200,12 @@ class RingMover:
             def program(name):
                 ip, mac = new_assignment[name]
                 node = self.tgen.net[name]
-                node.cmd_raises("ip link set dev eth0 address {}".format(mac))
-                node.cmd_raises("ip address add {} dev eth0".format(ip))
+                if self.execution_backend == "batch":
+                    self._ip_batch(node, "link set dev eth0 address {}".format(mac),
+                                   "address add {} dev eth0".format(ip))
+                else:
+                    node.cmd_raises("ip link set dev eth0 address {}".format(mac))
+                    node.cmd_raises("ip address add {} dev eth0".format(ip))
 
             phase_start = time.monotonic()
             self._parallel(program)
@@ -173,9 +216,14 @@ class RingMover:
                 began = time.time()
                 node.cmd_raises("ip link set dev eth0 up")
                 link_up = time.time()
-                node.cmd_raises("ip route replace default via {} dev eth0".format(
-                    self.gateways[name]))
-                verify_identity(name)
+                route_cmd = "ip route replace default via {} dev eth0".format(self.gateways[name])
+                if self.execution_backend == "batch" and self.verify_local_state:
+                    # Keep the separate link-up ACK timestamp used by audit_stress.
+                    output = node.cmd_raises(route_cmd + " && ip -j address show dev eth0")
+                    verify_identity(name, output)
+                else:
+                    node.cmd_raises(route_cmd)
+                    verify_identity(name)
                 return began, link_up, time.time()
 
             phase_start = time.monotonic()
@@ -191,39 +239,100 @@ class RingMover:
         else:
             # LIVE mode keeps eth0 UP. The ordering matters:
             # 1) remove all old IPs, preventing duplicate IPv4 identities;
-            # 2) add the new IPs while keeping each host's old MAC;
-            # 3) change MACs last, so arp_notify announces the NEW IP/MAC.
-            # Note: intermediate old-MAC/new-IP windows are a limitation of
-            # this identity-swap emulation, not a physical attachment move.
+            # ip_first (legacy): add IPs, then change MACs to trigger arp_notify.
+            # mac_first: change MACs with all IPv4 addresses absent, then add IPs.
+            # Phase barriers do not make MAC reassignment atomic.
             def remove_old_ip(name):
                 began = time.time()
                 self.tgen.net[name].cmd_raises("ip -4 addr flush dev eth0")
                 return began
 
+            phase_start = time.monotonic()
             flush_started = self._parallel(remove_old_ip)
+            live_flush_seconds = time.monotonic() - phase_start
 
             def configure_new_ip(name):
                 ip, _ = new_assignment[name]
                 node = self.tgen.net[name]
-                node.cmd_raises("ip address add {} dev eth0".format(ip))
-                node.cmd_raises("ip route replace default via {} dev eth0".format(
-                    self.gateways[name]))
-
-            self._parallel(configure_new_ip)
+                began = time.time()
+                addr = "address add {} dev eth0".format(ip)
+                route = "route replace default via {} dev eth0".format(self.gateways[name])
+                if self.execution_backend == "batch":
+                    self._ip_batch(node, addr, route)
+                else:
+                    node.cmd_raises("ip " + addr)
+                    node.cmd_raises("ip " + route)
+                return began, time.time()
 
             def configure_new_mac(name):
                 _, mac = new_assignment[name]
                 began = time.time()
                 self.tgen.net[name].cmd_raises(
                     "ip link set dev eth0 address {}".format(mac))
-                return began
+                return began, time.time()
 
-            mac_started = self._parallel(configure_new_mac)
-            self._parallel(verify_identity)
+            def timed_phase(fn):
+                phase_start = time.monotonic()
+                results = self._parallel(fn)
+                return results, time.monotonic() - phase_start
+
+            if self.live_order == "ip_first_combined":
+                def configure_combined(name):
+                    ip, mac = new_assignment[name]
+                    node = self.tgen.net[name]
+                    began = time.time()
+                    # Keep the IP before the MAC to preserve arp_notify.
+                    # Route last minimizes the new-IP/old-MAC interval.
+                    commands = ("address add {} dev eth0".format(ip),
+                                "link set dev eth0 address {}".format(mac),
+                                "route replace default via {} dev eth0".format(self.gateways[name]))
+                    if self.combine_verify:
+                        output = self._ip_batch(node, *commands, "address show dev eth0", json_output=True)
+                        batch_end = time.time()
+                        verify_identity(name, output)
+                        return began, batch_end, time.time()
+                    self._ip_batch(node, *commands)
+                    return began, time.time()
+
+                combined_times, combined_phase_seconds = timed_phase(configure_combined)
+                if self.combine_verify:
+                    live_combined_program_verify_seconds = combined_phase_seconds
+                    ready_times = {name: v[2] for name,v in combined_times.items()}
+                else:
+                    live_combined_seconds = combined_phase_seconds
+                    ready_times, live_combined_verify_seconds = timed_phase(
+                        lambda name: (verify_identity(name), time.time())[1])
+                live_combined_launch_skew = max(v[0] for v in combined_times.values()) - min(v[0] for v in combined_times.values())
+                live_combined_completion_skew = max(v[1] for v in combined_times.values()) - min(v[1] for v in combined_times.values())
+                # No individual address/MAC ACK timestamps inside ip -batch.
+                # Integrated verification has no independent programming end.
+                self.host_timing_latest = [dict(access_host=name,
+                    identity_ip=new_assignment[name][0].split("/")[0],
+                    identity_mac=new_assignment[name][1], leaf="leaf" + name[4],
+                    old_ip_flush_start_epoch=flush_started[name],
+                    combined_program_start_epoch=v[0],
+                    combined_program_end_epoch="" if self.combine_verify else v[1],
+                    combined_program_verify_end_epoch=v[1] if self.combine_verify else "",
+                    local_ready_epoch=ready_times[name]) for name,v in combined_times.items()]
+            else:
+                if self.live_order == "mac_first":
+                    mac_times, mac_seconds = timed_phase(configure_new_mac)
+                    ip_times, live_ip_route_seconds = timed_phase(configure_new_ip)
+                else:
+                    ip_times, live_ip_route_seconds = timed_phase(configure_new_ip)
+                    mac_times, mac_seconds = timed_phase(configure_new_mac)
+                # Verify only after both global programming barriers have completed.
+                ready_times, verify_seconds = timed_phase(lambda name: (verify_identity(name), time.time())[1])
+                live_mac_verify_seconds = mac_seconds + verify_seconds
+                live_mac_launch_skew = max(v[0] for v in mac_times.values()) - min(v[0] for v in mac_times.values())
+                self.host_timing_latest = [dict(access_host=name, identity_ip=new_assignment[name][0].split("/")[0],
+                    identity_mac=new_assignment[name][1], leaf="leaf" + name[4],
+                    old_ip_flush_start_epoch=flush_started[name],
+                    mac_change_start_epoch=v[0], mac_change_end_epoch=v[1],
+                    ip_route_start_epoch=ip_times[name][0], ip_route_end_epoch=ip_times[name][1],
+                    local_ready_epoch=ready_times[name]) for name,v in mac_times.items()]
             down_seconds = program_seconds = up_seconds = ""
-            down_skew = ""  # No interface-down transition in live mode.
-            up_skew = ""    # No interface-up transition in live mode.
-            # Stage launch skew is available in the optional timeline markers.
+            down_skew = up_skew = ""  # Live mode has no link-down/up commands.
 
         def announce(name):
             # Best-effort neighbor invalidation and ARP trigger after ALL
@@ -303,6 +412,15 @@ class RingMover:
             "reconnect_verify_phase_seconds": up_seconds,
             "down_launch_skew_seconds": down_skew,
             "up_launch_skew_seconds": up_skew,
+            "live_flush_phase_seconds": live_flush_seconds,
+            "live_ip_route_phase_seconds": live_ip_route_seconds,
+            "live_mac_verify_phase_seconds": live_mac_verify_seconds,
+            "live_mac_launch_skew_seconds": live_mac_launch_skew,
+            "live_combined_program_phase_seconds": live_combined_seconds,
+            "live_combined_launch_skew_seconds": live_combined_launch_skew,
+            "live_combined_verify_phase_seconds": live_combined_verify_seconds,
+            "live_combined_program_verify_phase_seconds": live_combined_program_verify_seconds,
+            "live_combined_completion_skew_seconds": live_combined_completion_skew,
         }
 
     def identity_location(self):
@@ -329,7 +447,7 @@ def run_ring_experiment(mover, cycles, interval_seconds, output_dir,
     position_rows = []
     post_move_rows = []
     host_timing_rows = []
-    host_fields = ["cycle", "access_host", "leaf", "identity_ip", "identity_mac", "disconnect_start_epoch", "link_up_command_start_epoch", "link_up_command_end_epoch", "local_ready_epoch"]
+    host_fields = ["cycle", "access_host", "leaf", "identity_ip", "identity_mac", "disconnect_start_epoch", "link_up_command_start_epoch", "link_up_command_end_epoch", "local_ready_epoch", "old_ip_flush_start_epoch", "mac_change_start_epoch", "mac_change_end_epoch", "ip_route_start_epoch", "ip_route_end_epoch", "combined_program_start_epoch", "combined_program_end_epoch", "combined_program_verify_end_epoch"]
     _write_csv(folder / "host_movement_timing.csv", host_timing_rows, host_fields)
     post_move_columns = ["cycle", "access_host", "robot_ip", "robot_mac", "action",
                          "gateway", "start_epoch", "end_epoch", "exit_code",
@@ -411,6 +529,11 @@ def run_ring_experiment(mover, cycles, interval_seconds, output_dir,
         time.sleep(max(0, recovery_seconds))
         meta = {
             "robot_count": mover.robot_count,
+            "movement_mode": mover.movement_mode,
+            "live_order": mover.live_order if mover.movement_mode == "live" else None,
+            "execution_backend": mover.execution_backend,
+            "movement_workers": mover.workers,
+            "combine_verify": mover.combine_verify,
             "cycles_requested": cycles,
             "cycles_completed": sum(r["success"] for r in rows),
             "planned_robot_movements": cycles * mover.robot_count,
@@ -438,6 +561,9 @@ CYCLE_COLUMNS = [
     "actual_T_seconds", "success", "start_epoch", "end_epoch", "apply_seconds",
     "disconnect_phase_seconds", "program_phase_seconds", "reconnect_verify_phase_seconds",
     "down_launch_skew_seconds", "up_launch_skew_seconds",
+    "live_flush_phase_seconds", "live_ip_route_phase_seconds", "live_mac_verify_phase_seconds", "live_mac_launch_skew_seconds",
+    "live_combined_program_phase_seconds", "live_combined_launch_skew_seconds", "live_combined_verify_phase_seconds",
+    "live_combined_program_verify_phase_seconds", "live_combined_completion_skew_seconds",
     "local_identity_verified", "post_move_action", "post_move_attempts",
     "post_move_rc_zero", "post_move_rc_nonzero", "post_move_action_seconds",
     "error",

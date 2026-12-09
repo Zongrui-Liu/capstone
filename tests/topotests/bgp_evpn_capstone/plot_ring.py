@@ -52,10 +52,14 @@ def plot(folder, prefix_style="hybrid"):
     note_ax.set_axis_off()
     plt.setp(axes[0].get_xticklabels(), visible=False)
     plt.setp(axes[1].get_xticklabels(), visible=False)
-    axes[0].plot(x, [num(r, "robot_advertisements") for r in series],
-                 marker=".", label="Moving-robot Type-2 ads/bin")
-    axes[0].plot(x, [num(r, "robot_withdrawals") for r in series],
-                 marker=".", label="Moving-robot Type-2 withdrawals/bin")
+    axes[0].plot(x, [num(r, "robot_origin_leaf_outbound_advertisements" if "robot_origin_leaf_outbound_advertisements" in r else "robot_advertisements") for r in series],
+                 marker=".", label="Robot leaf outbound Type-2 ads/bin")
+    axes[0].plot(x, [num(r, "robot_origin_leaf_outbound_withdrawals" if "robot_origin_leaf_outbound_withdrawals" in r else "robot_withdrawals") for r in series],
+                 marker=".", label="Robot leaf outbound Type-2 withdrawals/bin")
+    ingress = bool(meta.get("capture_leaf_ingress"))
+    if ingress:
+        axes[0].plot(x,[num(r,"robot_ingress_advertisements") for r in series],color="C0",linestyle="--",alpha=.8,label="Leaf ingress ads/bin")
+        axes[0].plot(x,[num(r,"robot_ingress_withdrawals") for r in series],color="C1",linestyle="--",alpha=.8,label="Leaf ingress withdrawals/bin")
     axes[0].set_ylabel("Type-2 NLRIs / {:g} s".format(bin_width))
     axes[0].legend(loc="upper right", fontsize=9)
 
@@ -105,6 +109,8 @@ def plot(folder, prefix_style="hybrid"):
     if prefix_style == "hybrid":
         axes[1].set_title("Actual observations + visual guides (dashed: gap > {:g} s)".format(gap_limit),
                           fontsize=9, loc="left")
+    endpoint_path=folder/"endpoint_deadlines.csv"
+    endpoints={int(r["cycle"]):r for r in read(endpoint_path)} if endpoint_path.exists() else {}
     by_cycle = {int(c["cycle"]): c for c in cycles}
     for d in deadlines:
         k = int(d["cycle"])
@@ -117,16 +123,27 @@ def plot(folder, prefix_style="hybrid"):
         fraction = 100*observed/n
         truncated = d.get("deadline_observed_full_T") != "1"
         # Bars are placed at the actual evaluated deadline, not at cycle start.
-        axes[2].bar(deadline, fraction, width=min(.55, max(.08,window*.18)),
+        width=min(.55, max(.08,window*.18))
+        e=endpoints.get(k,{})
+        endpoint_count=e.get("robots_all_remote_advertisements_by_T", "")
+        center=deadline-width/2 if endpoint_count!="" else deadline
+        axes[2].bar(center, fraction, width=width,
                     color="C0", alpha=.8, hatch="//" if truncated else None)
         axes[2].annotate(f"{observed}/{n}" + ("*" if truncated else ""),
-                         (deadline,fraction),xytext=(0,4),textcoords="offset points",
+                         (center,fraction),xytext=(0,4),textcoords="offset points",
                          ha="center",fontsize=8)
+        if endpoint_count!="":
+            remote=100*int(endpoint_count)/n
+            axes[2].bar(deadline+width/2,remote,width=width,color="C2",alpha=.8,hatch="//" if e.get("receipt_deadline_status")=="UNKNOWN" else None)
+            axes[2].annotate(f"{endpoint_count}/{n}",(deadline+width/2,remote),xytext=(0,4),textcoords="offset points",ha="center",fontsize=8)
+    if ingress:
+        from matplotlib.patches import Patch
+        axes[2].legend(handles=[Patch(color="C0",label="Local MAC/IP emitted"),Patch(color="C2",label="Both Type-2 forms received at every remote leaf")],loc="lower right",fontsize=8)
     axes[2].axhline(100,color="grey",linestyle="--",alpha=.6)
     axes[2].set_ylim(0,116)
-    axes[2].set_ylabel("MAC/IP ads by deadline (%)")
+    axes[2].set_ylabel("Robots by deadline (%)")
     axes[2].set_xlabel("Elapsed time since capture began (seconds)")
-    axes[2].set_title("Correct local-origin advertisements by cycle deadline (T or next actual move, whichever comes first)",fontsize=9,loc="left")
+    axes[2].set_title("Expected advertisements by cycle deadline (T or next actual move, whichever comes first)",fontsize=9,loc="left")
 
     for ax in axes:
         ax.grid(True, alpha=0.25)
@@ -146,7 +163,7 @@ def plot(folder, prefix_style="hybrid"):
         route_note = timing_note + (" Horizontal bars: query time bounds." if modern else "")
     note_ax.text(
         0.5, 0.5,
-        route_note + "\nGrey vertical dotted lines: actual cycle starts; faint colored horizontals: last pre-move observations.\n* Shortened deadline window. Final deadline hypothetical; local ads are not proof of remote route installation.",
+        route_note + "\nGrey vertical dotted lines: actual cycle starts; faint colored horizontals: last pre-move observations.\n* Shortened deadline window. Final deadline hypothetical; packet receipts do not prove RIB or FIB installation.",
         transform=note_ax.transAxes, ha="center", va="center", fontsize=8.5,
     )
     out = folder / ("summary_signaling_over_time.png" if prefix_style == "hybrid"
@@ -237,9 +254,9 @@ def plot(folder, prefix_style="hybrid"):
                         label="Expected identities not yet advertised",color="C0")
                 if any(math.isfinite(num(r,"reconnected_not_yet_advertised")) for r in data):
                     ax.step(t,[num(r,"reconnected_not_yet_advertised") for r in data],where="post",
-                            label="Link-up command completed, not yet advertised",color="C1")
+                            label=("Programming + verification batch returned, not yet advertised" if details.get("combine_verify") else "Combined IP/MAC/route batch completed, not yet advertised" if details.get("live_order")=="ip_first_combined" else "IP/MAC configuration completed, not yet advertised" if details.get("live_order")=="mac_first" else "MAC change completed, not yet advertised" if details.get("movement_mode")=="live" else "Link-up command completed, not yet advertised"),color="C1")
                 else:
-                    ax.text(.99,.92,"Link-up timing unavailable",ha="right",va="top",transform=ax.transAxes,fontsize=8)
+                    ax.text(.99,.92,"Attachment command timing unavailable",ha="right",va="top",transform=ax.transAxes,fontsize=8)
                 d=next((r for r in data if r["is_deadline"]=="1"),None)
                 if d:
                     ax.axvline(num(d,"elapsed_from_cycle_start_seconds"),color="grey",linestyle="--",label="Evaluated deadline")
@@ -251,6 +268,20 @@ def plot(folder, prefix_style="hybrid"):
             fig.suptitle("Outstanding expected MAC/IP advertisements — not FRR queue depth or remote route state")
             path=folder/"summary_outstanding_advertisements.png"
             fig.savefig(path,dpi=170); plt.close(fig); print("Created",path)
+
+    if endpoints and ingress:
+        fig, (ax, ax2)=plt.subplots(2,1,figsize=(11,7),constrained_layout=True,sharex=True)
+        keys=sorted(endpoints)
+        for key,label,marker in (("last_expected_remote_advertisement_seconds","Last required remote advertisement","o"),("last_expected_remote_withdrawal_seconds","Last required remote withdrawal","s"),("rib_all_correct_observed_seconds","All 5 RIBs observed correct (sampled)","^")):
+            ax.plot(keys,[num(endpoints[k],key) for k in keys],marker=marker,label=label,linestyle="None")
+        ax.axhline(float(details["requested_T_seconds"]),color="grey",linestyle="--",label="Movement deadline")
+        ax.set_ylabel("Seconds from cycle start"); ax.legend(fontsize=8); ax.grid(alpha=.25)
+        ax.set_title("Endpoint completion within observed cycle window — missing markers = incomplete or unknown")
+        ax2.bar([k-.18 for k in keys],[num(endpoints[k],"robots_all_remote_advertisements_by_T") for k in keys],width=.36,label="All remote leaves received both forms")
+        ax2.bar([k+.18 for k in keys],[num(endpoints[k],"robots_leaf5_both_advertisements_by_T") for k in keys],width=.36,label="Controller leaf received both forms")
+        ax2.axhline(float(details["robot_count"]),color="grey",linestyle="--")
+        ax2.set(xlabel="Movement cycle",ylabel="Robots",xticks=keys); ax2.legend(fontsize=8); ax2.grid(alpha=.25)
+        fig.savefig(folder/"summary_endpoint_convergence.png",dpi=170); plt.close(fig); print("Created",folder/"summary_endpoint_convergence.png")
 
     # TCP is optional and never occupies a panel in the primary dashboard.
     if any(math.isfinite(num(r,"bgp_tcp_sendq_max_bytes")) for r in series):

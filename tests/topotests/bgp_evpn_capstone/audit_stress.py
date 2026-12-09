@@ -27,7 +27,7 @@ def audit(folder):
     hosts={(int(r['cycle']),r['identity_ip'],r['identity_mac'].lower(),r['leaf']):r for r in read(timing)} if timing.exists() else {}
     ads=defaultdict(list)
     for e in events:
-        if e['event_type']=='advertisement' and e['ip_binding']=='mac_ip' and e['origin_class']=='local_origin' and e['source_router']==e['rd_owner_leaf']:
+        if e.get('direction')!='inbound' and e['event_type']=='advertisement' and e['ip_binding']=='mac_ip' and e['origin_class']=='local_origin' and e['source_router']==e['rd_owner_leaf']:
             ads[(e['ip'],e['mac'].lower(),e['source_router'])].append(float(e['timestamp_epoch']))
     for v in ads.values(): v.sort()
     summaries=[]; details=[]; pending=[]
@@ -40,7 +40,14 @@ def audit(folder):
         current=[]
         for r in expected:
             key=(r['identity_ip'],r['identity_mac'].lower(),r['leaf'])
-            h=hosts.get((k,*key),{}); launch=h.get('link_up_command_start_epoch'); ready=h.get('local_ready_epoch'); up=h.get('link_up_command_end_epoch')
+            h=hosts.get((k,*key),{}); launch=h.get('link_up_command_start_epoch') or h.get('mac_change_start_epoch') or h.get('combined_program_start_epoch'); ready=h.get('local_ready_epoch'); up=h.get('link_up_command_end_epoch') or h.get('mac_change_end_epoch') or h.get('combined_program_end_epoch') or h.get('combined_program_verify_end_epoch')
+            # In MAC-first live mode, the MAC change alone does not complete
+            # local IPv4 configuration. Use the later programming ACK for the
+            # pending-after-configuration curve, not for the first-ad filter.
+            mac_end=h.get('mac_change_end_epoch')
+            if meta.get('live_order')=='mac_first' and mac_end:
+                ip_end=h.get('ip_route_end_epoch')
+                up=max(float(mac_end),float(ip_end)) if ip_end else ''
             lo=max(start,float(launch)) if launch else start
             first=next((t for t in ads[key] if lo<=t<nxt),None)
             d=dict(cycle=k,robot_ip=key[0],mac=key[1],expected_leaf=key[2],
@@ -48,21 +55,30 @@ def audit(folder):
                    ad_from_cycle_start_seconds=first-start if first is not None else '',
                    advertised_by_T=int(first is not None and first<deadline),
                    advertised_before_next_or_end=int(first is not None),
-                   link_up_command_end_epoch=up or '',
+                   link_up_command_end_epoch=h.get('link_up_command_end_epoch') or '',
+                   mac_change_end_epoch=mac_end or '',
+                   ip_route_end_epoch=h.get('ip_route_end_epoch') or '',
+                   combined_program_start_epoch=h.get('combined_program_start_epoch') or '',
+                   combined_program_end_epoch=h.get('combined_program_end_epoch') or '',
+                   combined_program_verify_end_epoch=h.get('combined_program_verify_end_epoch') or '',
+                   attachment_command_end_epoch=up or '',
                    local_ready_epoch=ready or '',
                    local_ready_by_T=int(float(ready)<deadline) if ready else '',
-                   ad_minus_link_up_command_end_seconds=first-float(up) if first is not None and up else '')
+                   ad_minus_link_up_command_end_seconds=first-float(up) if first is not None and h.get('link_up_command_end_epoch') else '',
+                   ad_minus_mac_change_end_seconds=first-float(mac_end) if first is not None and mac_end else '',
+                   ad_minus_combined_program_verify_end_seconds=first-float(h['combined_program_verify_end_epoch']) if first is not None and h.get('combined_program_verify_end_epoch') else '',
+                   ad_minus_combined_program_end_seconds=first-float(h['combined_program_end_epoch']) if first is not None and h.get('combined_program_end_epoch') else '')
             current.append(d)
         # Current cycle only: each identity contributes once, on its first
         # matching local-origin MAC/IP advertisement. Missing link-up timestamps
         # are unknown, not evidence of zero pending reconnected identities.
         # Stop at next actual cycle or observation end; do not carry old targets
         # into a new movement. An ad during link-up is already complete on return.
-        up_known = sum(bool(r['link_up_command_end_epoch']) for r in current)
+        up_known = sum(bool(r['attachment_command_end_epoch']) for r in current)
         changes = defaultdict(lambda: [0, 0])  # ads, link-up-without-ad delta
         for r in current:
             ad = r['first_local_ad_epoch']
-            up = r['link_up_command_end_epoch']
+            up = r['attachment_command_end_epoch']
             if ad != '':
                 changes[float(ad)][0] += 1
             if up and start <= float(up) < nxt and (ad == '' or float(up) < float(ad)):

@@ -5,6 +5,7 @@ update-queue depth. They are not the # of queued BGP messages.
 """
 import csv
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -43,7 +44,8 @@ class RingObservation:
     def __init__(self, tgen, folder, script_dir, robot_ips,
                  sample_seconds=0.5, probe_interval_seconds=0.2,
                  capture_spine_egress=False, enable_controller_probes=False,
-                 capture_access_arp=False, capture_leaf_arp=False, tcp_queue_seconds=0):
+                 capture_access_arp=False, capture_leaf_arp=False, tcp_queue_seconds=0,
+                 capture_leaf_ingress=False, record_route_keys=False):
         self.tgen = tgen
         self.folder = Path(folder)
         self.script_dir = Path(script_dir)
@@ -51,6 +53,8 @@ class RingObservation:
         self.sample_seconds = sample_seconds
         self.probe_interval_seconds = probe_interval_seconds
         self.capture_spine_egress = capture_spine_egress
+        self.capture_leaf_ingress = capture_leaf_ingress
+        self.record_route_keys = record_route_keys
         self.enable_controller_probes = enable_controller_probes
         self.capture_access_arp = capture_access_arp
         self.capture_leaf_arp = capture_leaf_arp
@@ -66,6 +70,10 @@ class RingObservation:
         self.queue_thread = None
         self.queue_errors = []
         self.queue_count = 0
+        self.probe_backend = os.environ.get("CAPSTONE_RING_PROBE_BACKEND", "subprocess").strip().lower()
+        self.cpu_seconds = float(os.environ.get("CAPSTONE_RING_CPU_SAMPLE", "0"))
+        self.cpu_monitor = None
+        self.old_ping_group_range = None
 
     def _launch(self, node, argv, stderr_path):
         handle = stderr_path.open("w")
@@ -78,15 +86,17 @@ class RingObservation:
         self.processes.append((node, process))
         self.open_files.append(handle)
 
-    def _pcap(self, node, interface):
-        name = "bgp_{}_{}.pcap".format(node, interface)
+    def _pcap(self, node, interface, inbound=False):
+        peer = interface.removeprefix("eth-")
+        name = "bgp_{}_{}{}.pcap".format(node, interface, "_in" if inbound else "")
         self._launch(node, [
-            "tcpdump", "-n", "-i", interface, "-Q", "out",
+            "tcpdump", "-n", "-i", interface, "-Q", "in" if inbound else "out",
             "-s", "0", "-U", "-w", str(self.folder / name), "tcp port 179",
         ], self.folder / (name + ".stderr"))
         self.captures.append({
-            "source_router": node, "interface": interface,
-            "direction": "outbound", "file": name,
+            "source_router": peer if inbound else node, "interface": interface,
+            "direction": "inbound" if inbound else "outbound", "file": name,
+            "capture_node": node, "receiver_router": node if inbound else peer,
         })
 
     def __enter__(self):
@@ -99,10 +109,18 @@ class RingObservation:
             raise ValueError("TCP queue interval must be >= 0")
         if self.sample_seconds <= 0 or self.probe_interval_seconds <= 0:
             raise ValueError("Sampling intervals must be positive")
+        if self.probe_backend not in ("subprocess", "persistent"):
+            raise ValueError("CAPSTONE_RING_PROBE_BACKEND must be subprocess or persistent")
+        if not (self.cpu_seconds >= 0 and self.cpu_seconds < float("inf")):
+            raise ValueError("CAPSTONE_RING_CPU_SAMPLE must be finite and >= 0")
         try:
             for leaf in ROBOT_LEAVES:
                 for spine in SPINES:
                     self._pcap(leaf, "eth-" + spine)
+            if self.capture_leaf_ingress:
+                for leaf in (*ROBOT_LEAVES, "leaf5"):
+                    for spine in SPINES:
+                        self._pcap(leaf, "eth-" + spine, inbound=True)
             if self.capture_access_arp:
                 for leaf in ROBOT_LEAVES:
                     # The rotating robot is on host{N}1, one per leaf.
@@ -142,11 +160,24 @@ class RingObservation:
                 probe_script = self.script_dir / "probe_worker.py"
                 if not probe_script.is_file():
                     raise FileNotFoundError("Missing probe_worker.py: " + str(probe_script))
+                if self.probe_backend == "persistent":
+                    # Linux ICMP datagram sockets need a permitted group even
+                    # when the process is root. Change only the isolated
+                    # controller network namespace, and restore on exit.
+                    controller = self.tgen.net["controller"]
+                    old = controller.cmd_raises("sysctl -n net.ipv4.ping_group_range").strip().split()
+                    if len(old) != 2:
+                        raise RuntimeError("Cannot read controller ping_group_range")
+                    low, high = map(int, old)
+                    gid = os.getegid()
+                    if not low <= gid <= high:
+                        self.old_ping_group_range = (low, high)
+                        controller.cmd_raises('sysctl -w "net.ipv4.ping_group_range={} {}"'.format(gid, gid))
                 for ip in self.robot_ips:
                     self._launch("controller", [
                         sys.executable, "-u", str(probe_script), ip,
                         str(self.folder / ("controller_probe_" + ip + ".csv")),
-                        str(self.probe_interval_seconds),
+                        str(self.probe_interval_seconds), self.probe_backend,
                     ], self.folder / ("controller_probe_" + ip + ".stderr"))
             time.sleep(0.6)
             exited = [node for node, p in self.processes if p.poll() is not None]
@@ -157,10 +188,12 @@ class RingObservation:
                 "captures": self.captures,
                 "arp_captures": self.arp_captures,
                 "capture_leaf_arp": self.capture_leaf_arp,
+                "capture_leaf_ingress": self.capture_leaf_ingress,
+                "record_route_keys": self.record_route_keys,
                 "probe_ips": list(self.robot_ips) if self.enable_controller_probes else [],
                 "controller_probes_enabled": self.enable_controller_probes,
                 "scope": "leaf1-4 outbound to both spines" + (
-                    " AND leaf5 outbound to both spines AND spine1-2 outbound to all 5 leaves" if self.capture_spine_egress else ""),
+                    " AND leaf5 outbound to both spines AND spine1-2 outbound to all 5 leaves" if self.capture_spine_egress else "") + (" AND all five leaves inbound from both spines" if self.capture_leaf_ingress else ""),
                 "tcp_queue_note": "ss TCP Send-Q and Recv-Q bytes, NOT FRR's internal BGP queue",
                 "started_epoch": self.started_epoch,
                 "requested_sample_seconds": self.sample_seconds,
@@ -168,11 +201,20 @@ class RingObservation:
                 "tcp_queue_enabled": self.tcp_queue_seconds > 0,
                 "tcp_queue_sample_seconds": self.tcp_queue_seconds,
                 "probe_interval_seconds": self.probe_interval_seconds,
+                "probe_backend": self.probe_backend if self.enable_controller_probes else "disabled",
+                "cpu_sample_seconds": self.cpu_seconds,
+                "controller_ping_group_range_original": self.old_ping_group_range,
             }
             (self.folder / "capture_manifest.json").write_text(json.dumps(manifest, indent=2))
+            if self.record_route_keys:
+                (self.folder / "evpn_route_keys.jsonl").write_text("")
             self.stop_event.clear()
             self.sampler = threading.Thread(target=self._sample_loop, daemon=True)
             self.sampler.start()
+            if self.cpu_seconds > 0:
+                from cpu_monitor import CpuMonitor
+                self.cpu_monitor = CpuMonitor(self.folder, self.cpu_seconds)
+                self.cpu_monitor.start()
             if self.tcp_queue_seconds > 0:
                 self.queue_thread = threading.Thread(target=self._queue_loop, daemon=True)
                 self.queue_thread.start()
@@ -207,6 +249,12 @@ class RingObservation:
                         if not isinstance(count, int) or count < 0:
                             raise ValueError("missing/invalid numPrefix")
                         row[key] = count
+                        if self.record_route_keys:
+                            from endpoint_audit import compact_route_keys
+                            snap = compact_route_keys(response)
+                            snap.update(leaf=leaf, start_epoch=row[key+"_start_epoch"], end_epoch=time.time())
+                            with (self.folder / "evpn_route_keys.jsonl").open("a", buffering=1) as log:
+                                log.write(json.dumps(snap, separators=(",", ":")) + "\n")
                     except Exception as exc:
                         row[key] = ""
                         if len(self.sample_errors) < 20:
@@ -250,6 +298,8 @@ class RingObservation:
 
     def __exit__(self, typ, exc, tb):
         self.stop_event.set()
+        if self.cpu_monitor:
+            self.cpu_monitor.stop()
         sampler_still_running = False
         queue_still_running = False
         if self.queue_thread:
@@ -272,6 +322,13 @@ class RingObservation:
             handle.close()
         self.processes.clear()
         self.open_files.clear()
+        ping_range_restore_error = None
+        if self.old_ping_group_range is not None:
+            try:
+                self.tgen.net["controller"].cmd_raises('sysctl -w "net.ipv4.ping_group_range={} {}"'.format(*self.old_ping_group_range))
+            except Exception as exc:
+                ping_range_restore_error = repr(exc)
+            self.old_ping_group_range = None
         (self.folder / "observation_status.json").write_text(json.dumps({
             "samples": self.sample_count,
             "sample_errors": self.sample_errors,
@@ -279,5 +336,8 @@ class RingObservation:
             "queue_samples": self.queue_count,
             "queue_errors": self.queue_errors,
             "queue_sampler_still_running_at_shutdown": queue_still_running,
+            "cpu_samples": self.cpu_monitor.count if self.cpu_monitor else 0,
+            "cpu_error": self.cpu_monitor.error if self.cpu_monitor else None,
+            "ping_range_restore_error": ping_range_restore_error,
         }, indent=2))
         return False

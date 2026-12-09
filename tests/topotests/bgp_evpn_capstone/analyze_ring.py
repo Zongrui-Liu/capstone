@@ -49,10 +49,16 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
         decoded = rows(folder / "ring_bgp_type2_events.csv")
     else:
         for capture in manifest["captures"]:
-            decoded.extend(decode_capture(folder, capture))
+            for event in decode_capture(folder, capture):
+                event["receiver_router"] = capture.get("receiver_router", "")
+                event["capture_node"] = capture.get("capture_node", capture["source_router"])
+                decoded.append(event)
     if not decoded:
         raise ValueError("No Type-2 NLRI decoded in PCAPs")
     decoded.sort(key=lambda row: float(row["timestamp_epoch"]))
+    for event in decoded:
+        event.setdefault("receiver_router", "")
+        event.setdefault("capture_node", event["source_router"])
     active_macs = {m.lower() for m in meta["identity_assignment_after_test"]["identity_mac"].values()}
     # The legacy decoder labels just host11 as a robot; correct ring-specific labels.
     for event in decoded:
@@ -69,9 +75,15 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
             continue
         idx = min(bins - 1, int((ts - start) / bin_seconds))
         kind = event["event_type"]
+        if event.get("direction") == "inbound":
+            if event["mac"].lower() in active_macs:
+                counts[idx]["robot_ingress_" + kind] += 1
+            continue
         counts[idx][kind] += 1
         if event["mac"] in active_macs:
             counts[idx]["robot_" + kind] += 1
+            if event["source_router"] in ("leaf1","leaf2","leaf3","leaf4"):
+                counts[idx]["robot_origin_leaf_outbound_" + kind] += 1
             counts[idx]["robot_" + event["origin_class"] + "_" + kind] += 1
 
     probes = []
@@ -133,6 +145,10 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
             "advertisements_cumulative": running_adv,
             "withdrawals_cumulative": running_wd,
             "robot_advertisements": count["robot_advertisement"],
+            "robot_ingress_advertisements": count["robot_ingress_advertisement"],
+            "robot_origin_leaf_outbound_advertisements": count["robot_origin_leaf_outbound_advertisement"],
+            "robot_origin_leaf_outbound_withdrawals": count["robot_origin_leaf_outbound_withdrawal"],
+            "robot_ingress_withdrawals": count["robot_ingress_withdrawal"],
             "robot_withdrawals": count["robot_withdrawal"],
             "robot_local_advertisements": count["robot_local_origin_advertisement"],
             "robot_local_withdrawals": count["robot_local_origin_withdrawal"],
@@ -157,7 +173,7 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
         if lo is None:
             continue
         hi = as_float(cycles[i+1].get("start_epoch"), end) if i+1 < len(cycles) else end
-        interval_events = [e for e in decoded if lo <= float(e["timestamp_epoch"]) < hi]
+        interval_events = [e for e in decoded if e.get("direction") != "inbound" and lo <= float(e["timestamp_epoch"]) < hi]
         interval_probes = [p for p in probes if lo <= float(p["probe_start_epoch"]) < hi]
         r = dict(c)
         # Keep MAC-only and MAC/IP separate: MAC-only routes can continue to
@@ -186,9 +202,11 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
         "bin_seconds": bin_seconds,
         "monitored_links": len(manifest["captures"]),
         "capture_scope": manifest["scope"],
-        "all_type2_advertisements": sum(e["event_type"] == "advertisement" for e in decoded),
-        "all_type2_withdrawals": sum(e["event_type"] == "withdrawal" for e in decoded),
-        "moving_robot_nlri": sum(e["mac"] in active_macs for e in decoded),
+        "all_type2_advertisements": sum(e["event_type"] == "advertisement" and e.get("direction") != "inbound" for e in decoded),
+        "all_type2_withdrawals": sum(e["event_type"] == "withdrawal" and e.get("direction") != "inbound" for e in decoded),
+        "moving_robot_nlri": sum(e["mac"] in active_macs and e.get("direction") != "inbound" for e in decoded),
+        "moving_robot_ingress_nlri": sum(e["mac"] in active_macs and e.get("direction") == "inbound" for e in decoded),
+        "count_scope_note": "Legacy totals exclude inbound observations; ingress counts are separate.",
         "probe_total": len(probes),
         "probe_failures": sum(not int(p["success"]) for p in probes),
         "samples": len(fabric),
@@ -202,6 +220,8 @@ def main(folder, bin_seconds=0.1, reuse_events=False):
     print("Created ring_timeseries.csv, ring_cycle_summary.csv, ring_bgp_type2_events.csv")
     print(json.dumps(stats, indent=2))
     audit(folder)
+    from endpoint_audit import audit_endpoints
+    audit_endpoints(folder)
 
 
 if __name__ == "__main__":

@@ -860,13 +860,13 @@ def test_clockwise_ring_mobility():
         "CAPSTONE_EXTRA_PER_LEAF" in os.environ) else 4)
     robots = int(os.environ.get("CAPSTONE_RING_ROBOTS", default_movers))
     cycles = int(os.environ.get("CAPSTONE_RING_CYCLES", "4"))
-    interval = float(os.environ.get("CAPSTONE_RING_T", "3.0"))
+    interval = float(os.environ.get("CAPSTONE_RING_T", "12.0"))
     if (robots < 4 or robots % 4 or robots > ROBOT_COUNT
             or cycles < 1 or interval <= 0):
         pytest.fail("Ring robots must be a multiple of 4, between 4 and "
                     "configured host count {}; cycles>=1, T>0".format(ROBOT_COUNT))
     baseline = float(os.environ.get("CAPSTONE_RING_BASELINE", "3"))
-    recovery = float(os.environ.get("CAPSTONE_RING_RECOVERY", "5"))
+    recovery = float(os.environ.get("CAPSTONE_RING_RECOVERY", str(max(5.0, interval))))
     sample_interval = float(os.environ.get("CAPSTONE_RING_SAMPLE", "0.5"))
     probe_interval = float(os.environ.get("CAPSTONE_RING_PROBE", "0.2"))
     capture_spines = os.environ.get("CAPSTONE_RING_SPINE_EGRESS", "0") == "1"
@@ -890,7 +890,8 @@ def test_clockwise_ring_mobility():
                       kernel_arp_notify=True,
                       verify_local_state=True,
                       movement_mode=os.environ.get(
-                          "CAPSTONE_RING_MOVE_MODE", "down_up"))
+                          "CAPSTONE_RING_MOVE_MODE", "live"),
+                      execution_backend=os.environ.get("CAPSTONE_RING_EXEC_BACKEND", "batch"))
     robot_ips = sorted({mover.assignment[slot][0].split("/")[0]
                         for slot in mover.slots})
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -908,6 +909,8 @@ def test_clockwise_ring_mobility():
                          sample_seconds=sample_interval,
                          probe_interval_seconds=probe_interval,
                          capture_spine_egress=capture_spines,
+                         capture_leaf_ingress=os.environ.get("CAPSTONE_RING_LEAF_INGRESS", "1") == "1",
+                         record_route_keys=os.environ.get("CAPSTONE_RING_ROUTE_KEYS", "1") == "1",
                          capture_leaf_arp=capture_arp,
                          tcp_queue_seconds=float(os.environ.get("CAPSTONE_RING_TCP_SAMPLE", "0")),
                          enable_controller_probes=enable_probes):
